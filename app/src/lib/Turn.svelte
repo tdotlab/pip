@@ -1,0 +1,52 @@
+<script>
+  import { render } from "./markdown.js";
+  import Work from "./Work.svelte";
+  import Proposal from "./Proposal.svelte";
+
+  let { turn } = $props();
+
+  const user = $derived(turn.items.find((i) => i.type === "userMessage"));
+  const userText = $derived(user?.content?.map((c) => c.text).join("\n") ?? "");
+  const work = $derived(turn.items.filter((i) => !["userMessage", "agentMessage"].includes(i.type)));
+  const messages = $derived(turn.items.filter((i) => i.type === "agentMessage"));
+  const live = $derived(turn.status === "inProgress");
+</script>
+
+<article class="turn">
+  {#if userText}<div class="you">{userText}</div>{/if}
+
+  {#if work.length || live}
+    <Work items={work} {live} startedAt={turn.startedAt} completedAt={turn.completedAt} />
+  {/if}
+
+  {#each messages as m (m.id)}
+    <div class="reply">{@html render(m.text)}{#if live && m === messages[messages.length - 1]}<span class="cursor"></span>{/if}</div>
+  {/each}
+
+  {#if turn.approval}
+    <Proposal {turn} />
+  {/if}
+
+  {#if turn.status === "interrupted"}
+    <p class="stopped">Stopped.</p>
+  {/if}
+</article>
+
+<style>
+  .turn { margin-bottom: 22px; }
+  .you {
+    padding: 8px 11px; margin-bottom: 10px; white-space: pre-wrap;
+    background: var(--raised); border: 1px solid var(--line-soft); border-radius: 6px; color: var(--strong);
+  }
+  .reply { color: var(--text); line-height: 1.55; }
+  .reply :global(p) { margin: 0 0 9px; }
+  .reply :global(ul), .reply :global(ol) { margin: 0 0 9px; padding-left: 20px; }
+  .reply :global(li) { margin-bottom: 4px; }
+  .reply :global(li::marker) { color: var(--weak); }
+  .reply :global(strong) { color: var(--strong); font-weight: 600; }
+  .reply :global(code) { background: var(--well); padding: 1px 4px; border-radius: 3px; }
+  .reply :global(blockquote) { margin: 0 0 9px; padding: 2px 0 2px 10px; border-left: 2px solid var(--line); color: var(--weak); }
+  .cursor { display: inline-block; width: 7px; height: 14px; margin-left: 2px; vertical-align: -2px; background: var(--amber); animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .stopped { color: var(--weak); font-size: 13px; margin: 0; }
+</style>

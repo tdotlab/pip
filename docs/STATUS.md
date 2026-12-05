@@ -129,6 +129,14 @@ larger list with the guide's bug fixes and an MCM mod played into Goodsprings.
 - Large conditional installers (many pages, many flags): only three real XML
   installers tried.
 
+## Desktop app
+
+Front end only, on mock data built from a real test run: mod list, plugins,
+downloads, setup, and Builder (sign-in, model and effort, streamed turns with
+tool use, proposals, install progress). Checked in a browser and built as a
+Tauri exe. Nothing is wired: no pip-core commands, no Codex process, no real
+install or launch.
+
 ## Next
 
 - Run UEESM Fixes; fetch the Stewie Tweaks preset through a `url` entry.
@@ -142,5 +150,6 @@ larger list with the guide's bug fixes and an MCM mod played into Goodsprings.
 - Register Pip as a Nexus application, and later its own Nexus login (OAuth),
   before Pip is shared beyond private testing (see DECISIONS).
 - Check the VNV example against the current guide (order, files, new entries).
-- Later: an installer, a desktop UI, an MCP server over `pip-core`, an embedded
-  agent.
+- Desktop app: Tauri commands over `pip-core`, then `codex app-server` behind
+  Builder (login, models, turns, approvals as recipe edits).
+- Later: an installer, an MCP server over `pip-core`.

@@ -11,6 +11,25 @@ Judgment (which mods, which options) lives in the recipe and is made by a person
 or an agent. Everything after the recipe is deterministic code. The agent never
 writes MO2 files directly; the skill tells it to go through `pipnv`.
 
+## Desktop app
+
+`app/` is a Svelte 5 front end (plain JavaScript, runes) in a Tauri 2 window.
+The window talks to two things, both mocked for now with the shapes the real
+ones return:
+
+- `src/lib/backend.js`: the pack, plugins, setup and install. These become
+  Tauri commands that call `pip-core`.
+- `src/lib/codex.js`: Builder. The shell will spawn `codex app-server` and
+  forward its JSON-RPC both ways. The mock uses the same method names
+  (`account/login/start`, `model/list`, `thread/start`, `turn/start`,
+  `item/*` notifications) and item types (reasoning, commandExecution,
+  webSearch, fileChange, agentMessage).
+
+App state lives in `src/lib/state.svelte.js`. Builder's edits arrive as a
+fileChange approval on the recipe; the window shows it as a proposal and as
+amber rows in the mod list, and answers the approval when the person accepts or
+discards.
+
 ## pip-core modules
 
 | Module | Job |

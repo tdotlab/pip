@@ -1,0 +1,68 @@
+# Desktop app design
+
+The desktop app (`app/`) should feel like a mod manager, not a chat app with a
+list attached. Mod Organizer 2 is the reference: dense rows, category
+separators, a detail pane. Pip is friendlier in its words and states, not in
+decoration.
+
+## Layout
+
+```
++-------------------------------------------------------------+-----------------+
+| Pip  [pack v] into <instance>, profile <p>   Play  Install  |                 |
+| Mods  Plugins  Downloads  Setup                             |  Builder        |
+| filter                     47 mods  804 MB  2 steps to do   |  thread [v]     |
+| # [x] Name            Source   Version  Size  Status        |  turns...       |
+| > Category separator                                        |  changes card   |
+| ...                                                         |                 |
+| detail pane for the selected row                            |  composer       |
++-------------------------------------------------------------+-----------------+
+| status bar: Nexus, MO2, xNVSE                   Builder: model, effort       |
+```
+
+Builder is a resizable side column (340 to 720 px, remembered). Under 1100 px it
+becomes an overlay. Everything Builder suggests shows up in the main list, so the
+list stays the place where decisions are made.
+
+## Colour: one meaning each
+
+| Token | Hex | Means |
+|---|---|---|
+| `--amber` | `#f2a93b` | Needs your decision: primary action, suggested changes, steps to do, focus, active tab |
+| `--ok` | `#96bb6c` | A check passed (plugin check, Setup items) |
+| `--error` | `#e5675c` | Something failed |
+| `--weak` | `#978f84` | Normal, settled state (Installed, Downloaded, Done) |
+
+Normal state stays quiet. A list where every row says "Installed" in green is
+noise; colour marks only what is different. The base is a warm graphite
+(`--bg #24221f`, `--side #1d1b19`, `--well #161513`), not blue-black.
+
+## Type
+
+Barlow for the UI, Barlow Semi Condensed for headings and tabs (MO2 and Fallout
+signage are both condensed and utilitarian), JetBrains Mono only for commands
+and paths. Body 14 px, tabular numbers. No all-caps labels.
+
+## Builder
+
+Builder runs on Codex (`codex app-server`). Codex is named where it matters
+(sign-in, Setup) and nowhere else; the panel is part of the app, not a pasted
+chat window.
+
+- Sign-in is ChatGPT through the browser, with an API key as the fallback.
+- Model and reasoning effort sit in the composer, with the 5-hour limit meter.
+- Tool use is one collapsible "Worked for Xs" box per turn: commands, web
+  searches and edits, with output on click.
+- Builder edits the pack only through a proposal ("Changes to <pack>"): a
+  modlist diff the person accepts or discards. Accepting edits the recipe;
+  nothing downloads until Install.
+
+## Copy
+
+Plain verbs, sentence case, no taglines. Buttons say what happens ("Accept
+changes", "Install 2 mods"), and the result uses the same words ("Accepted").
+Empty states say what to do next.
+
+## Icon
+
+A die face with one pip: the name, and a nod to the New Vegas casinos.

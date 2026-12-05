@@ -80,3 +80,17 @@ ticked again by the next apply.
 carry variants as extra main files, so taking all of them is wrong. Some carry a
 required settings file that way, so `plan` lists the main files it did not take
 when the recipe names none.
+
+**Desktop app: Tauri 2 and Svelte 5 in plain JavaScript.** Same stack as Porch,
+so the shell is a thin Rust layer that can call `pip-core` directly. No
+TypeScript.
+
+**Builder runs on Codex app-server.** People sign in with their ChatGPT account,
+so Builder costs them nothing extra, and app-server already streams reasoning,
+commands and file edits as typed items with approval requests. Pip names Codex
+in sign-in and Setup and otherwise presents Builder as part of the app.
+
+**Builder changes a pack only through an approved recipe edit.** Its changes
+arrive as a fileChange approval on the recipe and are shown as a modlist diff
+plus marked rows. Accepting edits the recipe; installing stays a separate,
+explicit step. Builder cannot install, delete or launch anything.

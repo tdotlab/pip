@@ -1,0 +1,99 @@
+/* Pip's tokens. The design notes are in docs/DESIGN.md. */
+:root {
+  --bg: #24221f;        /* the main surface */
+  --side: #1d1b19;      /* nav column, Builder panel */
+  --raised: #2d2a26;    /* header rows, toolbars, menus */
+  --well: #161513;      /* inputs, code, the composer */
+  --line: #3a3632;
+  --line-soft: #2f2c29;
+  --row-alt: #272522;
+  --hover: #302d29;
+  --select: #3e3527;
+
+  --text: #d6cfc2;
+  --strong: #f2ece1;
+  --weak: #978f84;
+
+  --amber: #f2a93b;     /* needs your decision: primary action, pending changes, steps to do */
+  --amber-dim: #6b4e22;
+  --amber-ink: #1f1608;
+  --ok: #96bb6c;        /* installed, done, no problems */
+  --error: #e5675c;
+  --link: #8fb9d8;
+
+  --sans: "Barlow", "Segoe UI", system-ui, sans-serif;
+  --cond: "Barlow Semi Condensed", "Barlow", "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", Consolas, monospace;
+
+  --r: 4px;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 400 14px/1.45 var(--sans);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, kbd, .mono { font-family: var(--mono); font-size: 12.5px; }
+
+:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
+
+::selection { background: var(--amber-dim); color: var(--strong); }
+
+::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar-thumb { background: #3d3935; border: 3px solid transparent; background-clip: content-box; border-radius: 6px; }
+::-webkit-scrollbar-thumb:hover { background-color: #504a44; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* Buttons: text labels, flat, square-ish. */
+.btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 30px; padding: 0 12px;
+  background: var(--raised); border: 1px solid var(--line); border-radius: var(--r);
+  color: var(--strong); font-weight: 500; white-space: nowrap; cursor: pointer;
+}
+.btn:hover { background: #36332e; border-color: #504a44; }
+.btn:active { background: #2a2724; }
+.btn:disabled { color: var(--weak); background: transparent; cursor: default; border-color: var(--line-soft); }
+.btn.primary { background: var(--amber); border-color: var(--amber); color: var(--amber-ink); font-weight: 600; }
+.btn.primary:hover { background: #f7b85a; }
+.btn.primary:disabled { background: transparent; color: var(--weak); border-color: var(--line-soft); font-weight: 500; }
+.btn.quiet { background: transparent; border-color: transparent; color: var(--text); }
+.btn.quiet:hover { background: var(--hover); border-color: var(--line); color: var(--strong); }
+.btn.small { height: 26px; padding: 0 9px; font-size: 13px; }
+
+.field {
+  height: 30px; padding: 0 9px;
+  background: var(--well); border: 1px solid var(--line); border-radius: var(--r);
+  color: var(--strong);
+}
+.field::placeholder { color: var(--weak); }
+.field:focus { outline: none; border-color: var(--amber); }
+
+.check {
+  appearance: none; width: 15px; height: 15px; margin: 0; flex: none;
+  border: 1px solid #5a544d; border-radius: 3px; background: var(--well); cursor: pointer;
+  display: inline-grid; place-content: center;
+}
+.check:checked { background: #c9c0b1; border-color: #c9c0b1; }
+.check:checked::after {
+  content: ""; width: 8px; height: 4px; margin-top: -2px;
+  border: 2px solid #24221f; border-top: 0; border-right: 0; transform: rotate(-45deg);
+}
+.check:disabled { opacity: .5; cursor: default; }
+
+.weak { color: var(--weak); }
+.strong { color: var(--strong); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 0s !important; transition-duration: 0s !important; }
+}

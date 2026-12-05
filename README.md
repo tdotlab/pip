@@ -65,14 +65,31 @@ a block at the top of `modlist.txt`; mods you installed yourself are left alone.
 Game-root files (xNVSE) are copied into the game folder and tracked. State,
 staging and backups live in `<instance>/pip/`.
 
+## Desktop app (preview)
+
+`app/` is a Tauri 2 + Svelte 5 desktop front end: an MO2-style mod list with
+Builder, an assistant that runs on Codex and drafts changes to the pack. It runs
+on mock data today; nothing in it touches MO2 yet. Design notes are in
+`docs/DESIGN.md`.
+
+```powershell
+cd app
+npm install
+npm run dev            # the window's front end in a browser, http://127.0.0.1:1430
+npx tauri build --no-bundle   # app/src-tauri/target/release/pip-desktop.exe
+```
+
+`#signed-out` and `#new` on the dev URL show Builder's first-run states.
+
 ## Layout
 
 ```
 crates/pip-core   the library: recipe, lock, nexus, archive, fomod, layout, mo2, plugins, apply
 crates/pipnv      the CLI
+app/              desktop app (Svelte front end, Tauri shell in app/src-tauri)
 skills/pip        the agent skill
 recipes/examples  example recipes
-docs/             architecture, status, decisions
+docs/             architecture, status, decisions, design
 ```
 
 ## License

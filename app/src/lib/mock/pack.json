@@ -1,0 +1,1195 @@
+{
+ "name": "VNV Utilities",
+ "description": "VNV utilities and bug fixes, with JAM to give MCM a menu.",
+ "mods": [
+  {
+   "name": "FNV 4GB Patcher",
+   "category": "Patchers",
+   "target": "game-root",
+   "enabled": true,
+   "why": "Lets the game use 4 GB of memory and load xNVSE on a normal launch. Steam and GOG only.",
+   "steps": null,
+   "nexus": 62552,
+   "fomod": {},
+   "nexusName": "FNV 4GB Patcher",
+   "author": "Roy Batty - LuthienAnarion",
+   "version": "1.5",
+   "files": [
+    {
+     "name": "4GB Patcher",
+     "version": "1.5",
+     "size": 104303
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Run the 4GB patcher",
+   "category": "Patchers",
+   "target": "manual",
+   "enabled": true,
+   "why": null,
+   "steps": "Pip put FNVpatch.exe in the game folder. Run it once; it should say FalloutNV.exe patched, and it keeps FalloutNV_backup.exe.",
+   "nexus": null,
+   "fomod": {},
+   "nexusName": null,
+   "author": null,
+   "version": null,
+   "files": [],
+   "plugins": [],
+   "status": "done"
+  },
+  {
+   "name": "Epic Games Patcher",
+   "category": "Patchers",
+   "target": "manual",
+   "enabled": false,
+   "why": null,
+   "steps": "Only for the Epic Games Store copy. Follow the mod page instructions before running the 4GB patcher.",
+   "nexus": 81281,
+   "fomod": {},
+   "nexusName": "Epic Games Patcher",
+   "author": "lStewieAl - C6",
+   "version": "2.2",
+   "files": [],
+   "plugins": [],
+   "status": "disabled"
+  },
+  {
+   "name": "Vanilla BSAs Patcher",
+   "category": "Patchers",
+   "target": "manual",
+   "enabled": true,
+   "why": null,
+   "steps": "In MO2 create an empty mod named Patched BSAs, run the patcher with that folder as Custom output path, then enable it. Its Vorbis upgrade also replaces libvorbis.dll and libvorbisfile.dll and adds ogg.dll in the game folder.",
+   "nexus": 98738,
+   "fomod": {},
+   "nexusName": "Vanilla BSAs Patcher",
+   "author": "Ungeziefi",
+   "version": "1.1.1",
+   "files": [],
+   "plugins": [],
+   "status": "done"
+  },
+  {
+   "name": "UEESM Fixes",
+   "category": "Patchers",
+   "target": "manual",
+   "enabled": true,
+   "why": null,
+   "steps": "Create an empty folder named Fixed ESMs in MO2's mods folder, run Installer.exe with that folder as Mod folder path, then enable it in MO2.",
+   "nexus": 92289,
+   "fomod": {},
+   "nexusName": "Ultimate Edition ESM Fixes Remastered",
+   "author": "Kazopert and RoyBatty",
+   "version": "1.03",
+   "files": [],
+   "plugins": [],
+   "status": "todo"
+  },
+  {
+   "name": "xNVSE",
+   "category": "Utilities",
+   "target": "game-root",
+   "enabled": true,
+   "why": "The script extender. Almost every modern New Vegas mod needs it.",
+   "steps": null,
+   "nexus": 67883,
+   "fomod": {},
+   "nexusName": "New Vegas Script Extender (NVSE xNVSE)",
+   "author": "xNVSE Team",
+   "version": "6.4.9",
+   "files": [
+    {
+     "name": "New Vegas Script Extender (xNVSE)",
+     "version": "6.4.9",
+     "size": 5326524
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "JIP LN NVSE Plugin",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Engine fixes and script functions that most of the mod scene depends on.",
+   "steps": null,
+   "nexus": 58277,
+   "fomod": {},
+   "nexusName": "JIP LN NVSE Plugin",
+   "author": "jazzisparis and LuthienAnarion",
+   "version": "57.30",
+   "files": [
+    {
+     "name": "JIP LN NVSE Plugin",
+     "version": "57.30",
+     "size": 1485986
+    },
+    {
+     "name": "JIP LN Settings INI",
+     "version": "56.24",
+     "size": 2929
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "JohnnyGuitar NVSE",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "More script functions and engine fixes; required by many newer mods.",
+   "steps": null,
+   "nexus": 66927,
+   "fomod": {},
+   "nexusName": "JohnnyGuitar NVSE",
+   "author": "c6 - carxt - lStewieAl - WallSoGB",
+   "version": "5.28",
+   "files": [
+    {
+     "name": "JohnnyGuitar NVSE",
+     "version": "5.28",
+     "size": null
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "JohnnyGuitar NVSE INI Preset",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "The guide's recommended JohnnyGuitar settings.",
+   "steps": null,
+   "nexus": 86200,
+   "fomod": {},
+   "nexusName": "JohnnyGuitar NVSE - INI Presets",
+   "author": "carxt - c6 - Ungeziefi - WallSoGB",
+   "version": "5.28",
+   "files": [
+    {
+     "name": "JohnnyGuitar NVSE - All Tweaks Preset",
+     "version": "5.28",
+     "size": 1223
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "ShowOff xNVSE Plugin",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Script functions required by many newer mods.",
+   "steps": null,
+   "nexus": 72541,
+   "fomod": {},
+   "nexusName": "ShowOff xNVSE Plugin",
+   "author": "The Dormies - Demorome - Trooper - WallSoyGB",
+   "version": "1.84",
+   "files": [
+    {
+     "name": "ShowOff xNVSE",
+     "version": "1.84",
+     "size": 4898966
+    },
+    {
+     "name": "ShowOff INI",
+     "version": "--",
+     "size": 381
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "New Vegas Tick Fix",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Fixes timing, stutter and several engine bugs. One of the biggest stability wins.",
+   "steps": null,
+   "nexus": 66537,
+   "fomod": {},
+   "nexusName": "NVTF - New Vegas Tick Fix",
+   "author": "Carxt - Tgspy - lStewieAl - WallSoGB",
+   "version": "10.61",
+   "files": [
+    {
+     "name": "NVTF",
+     "version": "10.61",
+     "size": 184704
+    },
+    {
+     "name": "NVTF - INI",
+     "version": "10.6",
+     "size": 1401
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "kNVSE Animation Plugin",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Animation framework that weapon and animation mods build on.",
+   "steps": null,
+   "nexus": 71336,
+   "fomod": {},
+   "nexusName": "kNVSE Animation Plugin",
+   "author": "Kormakur",
+   "version": "46",
+   "files": [
+    {
+     "name": "kNVSE",
+     "version": "46",
+     "size": 3615210
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "User Interface Organizer",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Lets UI mods coexist without overwriting each other's menus.",
+   "steps": null,
+   "nexus": 57174,
+   "fomod": {},
+   "nexusName": "UIO - User Interface Organizer",
+   "author": "jazzisparis",
+   "version": "2.30",
+   "files": [
+    {
+     "name": "UIO - User Interface Organizer",
+     "version": "2.30",
+     "size": 16168
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "hNVSE",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Part of the VNV utilities baseline.",
+   "steps": null,
+   "nexus": 85748,
+   "fomod": {},
+   "nexusName": "hNVSE",
+   "author": "DuncanWasHere and A User",
+   "version": "1.2",
+   "files": [
+    {
+     "name": "hNVSE",
+     "version": "1.2",
+     "size": 2175295
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "ITR",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Part of the VNV utilities baseline.",
+   "steps": null,
+   "nexus": 96922,
+   "fomod": {},
+   "nexusName": "ITR NVSE",
+   "author": "intotherough",
+   "version": "2.3.0",
+   "files": [
+    {
+     "name": "itr nvse",
+     "version": "2.3.0",
+     "size": 2312105
+    },
+    {
+     "name": "itr nvse config",
+     "version": "2.1.0",
+     "size": null
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Mod Limit Fix",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Raises the open-file limit so the game survives more than about 139 plugins.",
+   "steps": null,
+   "nexus": 68714,
+   "fomod": {},
+   "nexusName": "FNV Mod Limit Fix",
+   "author": "iranrmrf",
+   "version": "7",
+   "files": [
+    {
+     "name": "MLF",
+     "version": "7",
+     "size": 55320
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Crash Logger",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Writes a crash log, so crashes can actually be diagnosed.",
+   "steps": null,
+   "nexus": 82540,
+   "fomod": {},
+   "nexusName": "Yvile's Crash Logger",
+   "author": "yvileapsis",
+   "version": "5.17a",
+   "files": [
+    {
+     "name": "Crash Logger",
+     "version": "5.17a",
+     "size": 1796461
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Improved Console",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "A usable console for testing and fixing things in game.",
+   "steps": null,
+   "nexus": 70801,
+   "fomod": {},
+   "nexusName": "Improved Console (NVSE)",
+   "author": "Kormakur",
+   "version": "3",
+   "files": [
+    {
+     "name": "Improved Console",
+     "version": "3",
+     "size": 1524024
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Console Paste",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Paste into the console.",
+   "steps": null,
+   "nexus": 65906,
+   "fomod": {},
+   "nexusName": "Console Paste Support",
+   "author": "lStewieAl",
+   "version": "2.3",
+   "files": [
+    {
+     "name": "Console Paste",
+     "version": "2.3",
+     "size": 74815
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Shader Loader",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Needed by shader and lighting mods.",
+   "steps": null,
+   "nexus": 87814,
+   "fomod": {},
+   "nexusName": "Shader Loader - NVSE",
+   "author": "WallSoGB",
+   "version": "1.40",
+   "files": [
+    {
+     "name": "Shader Loader - NVSE",
+     "version": "1.40",
+     "size": 177100
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "ISControl",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Part of the VNV utilities baseline; visual mods use it.",
+   "steps": null,
+   "nexus": 75417,
+   "fomod": {},
+   "nexusName": "ISControl Enabler and Ironsights adjuster (now ESPless)",
+   "author": "B42",
+   "version": "2.3",
+   "files": [
+    {
+     "name": "ISControl",
+     "version": "2.3",
+     "size": 19068
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "No Exit to Main Menu",
+   "category": "Utilities",
+   "target": "data",
+   "enabled": true,
+   "why": "Part of the VNV utilities baseline (stability).",
+   "steps": null,
+   "nexus": 86136,
+   "fomod": {},
+   "nexusName": "No Exit to Main Menu",
+   "author": "Stentorious",
+   "version": "1.4",
+   "files": [
+    {
+     "name": "No Exit to Main Menu",
+     "version": "1.4",
+     "size": 1260
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "YUP",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "The main bug fix compilation for the base game and DLC.",
+   "steps": null,
+   "nexus": 51664,
+   "fomod": {},
+   "nexusName": "Yukichigai Unofficial Patch - YUP",
+   "author": "Yukichigai -maintained by sandbox",
+   "version": "14.0",
+   "files": [
+    {
+     "name": "YUP - Base Game and All DLC",
+     "version": "14.0",
+     "size": 64643065
+    }
+   ],
+   "plugins": [
+    "YUP - Base Game + All DLC.esm"
+   ],
+   "status": "installed"
+  },
+  {
+   "name": "Unofficial Patch NVSE Plus",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Script-extender fixes on top of YUP.",
+   "steps": null,
+   "nexus": 71239,
+   "fomod": {},
+   "nexusName": "Unofficial Patch NVSE Plus",
+   "author": "The UPNVSE Pals",
+   "version": "1.7.3",
+   "files": [
+    {
+     "name": "Unofficial Patch NVSE Plus",
+     "version": "1.7.3",
+     "size": 85937
+    }
+   ],
+   "plugins": [
+    "Unofficial Patch NVSE Plus.esp"
+   ],
+   "status": "installed"
+  },
+  {
+   "name": "Supplementary Fixes and Tweaks",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Small fixes the two patches leave out.",
+   "steps": null,
+   "nexus": 98514,
+   "fomod": {},
+   "nexusName": "Supplementary Fixes and Tweaks",
+   "author": "d20",
+   "version": "1.0.5",
+   "files": [
+    {
+     "name": "Supplementary Fixes And Tweaks",
+     "version": "1.0.5",
+     "size": 54266
+    }
+   ],
+   "plugins": [
+    "d20Fixes.esm"
+   ],
+   "status": "installed"
+  },
+  {
+   "name": "Stewie Tweaks",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Engine fixes with an in-game settings menu.",
+   "steps": null,
+   "nexus": 66347,
+   "fomod": {},
+   "nexusName": "lStewieAl's Tweaks and Engine Fixes",
+   "author": "lStewieAl",
+   "version": "10.05",
+   "files": [
+    {
+     "name": "Stewie Tweaks",
+     "version": "10.05",
+     "size": 7327030
+    },
+    {
+     "name": "Stewie Tweaks INI",
+     "version": "2.1",
+     "size": 535
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Stewie Tweaks VNV INI",
+   "category": "Bug Fixes",
+   "target": "manual",
+   "enabled": true,
+   "why": null,
+   "steps": "The guide's preset is on GitHub (ModdingLinked/Stewie-Tweaks-INIs releases). Download it and install the archive in MO2. It replaces the default INI Pip installed with Stewie Tweaks.",
+   "nexus": null,
+   "fomod": {},
+   "nexusName": null,
+   "author": null,
+   "version": null,
+   "files": [],
+   "plugins": [],
+   "status": "todo"
+  },
+  {
+   "name": "Engine Optimizations",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Faster loading and saving.",
+   "steps": null,
+   "nexus": 80993,
+   "fomod": {},
+   "nexusName": "lStewieAl's Engine Optimizations",
+   "author": "lStewieAl",
+   "version": "1.0",
+   "files": [
+    {
+     "name": "Engine Optimizations",
+     "version": "1.0",
+     "size": 45589
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Fast Weapon Lag Fix",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Fixes a combat framerate drop.",
+   "steps": null,
+   "nexus": 71973,
+   "fomod": {},
+   "nexusName": "Combat Lag Fix (NVSE)",
+   "author": "lStewieAl",
+   "version": "1.0",
+   "files": [
+    {
+     "name": "Fast Weapon Lag Fix",
+     "version": "1.0",
+     "size": 5027
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "VATS Lag Fix",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Removes the wait before VATS shows hit chances.",
+   "steps": null,
+   "nexus": 84823,
+   "fomod": {},
+   "nexusName": "VATS Lag Fix",
+   "author": "lStewieAl",
+   "version": "1.0",
+   "files": [
+    {
+     "name": "VATS Lag Fix",
+     "version": "1.0",
+     "size": 43973
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "ActorCause Save Bloat Fix",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Keeps save files from bloating.",
+   "steps": null,
+   "nexus": 80666,
+   "fomod": {},
+   "nexusName": "ActorCause Save Bloat Fix",
+   "author": "lStewieAl",
+   "version": "1.0",
+   "files": [
+    {
+     "name": "ActorCause Save Bloat Fix",
+     "version": "1.0",
+     "size": 44180
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Viewmodel Shake Fix",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Stops weapon shake while aiming far from the map center.",
+   "steps": null,
+   "nexus": 84443,
+   "fomod": {},
+   "nexusName": "Viewmodel Shake Fix - NVSE",
+   "author": "WallSoGB",
+   "version": "1.21",
+   "files": [
+    {
+     "name": "Viewmodel Shake Fix - NVSE",
+     "version": "1.21",
+     "size": 1648
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Weapon Mesh Improvement Mod",
+   "category": "Meshes",
+   "target": "data",
+   "enabled": true,
+   "why": "Better weapon meshes. Listed above Iron Sights Aligned so its patch wins.",
+   "steps": null,
+   "nexus": 65052,
+   "fomod": {},
+   "nexusName": "Weapon Mesh Improvement Mod",
+   "author": "Roy Batty",
+   "version": "1.3",
+   "files": [
+    {
+     "name": "Weapon Mesh Improvement Mod",
+     "version": "1.3",
+     "size": 52820500
+    }
+   ],
+   "plugins": [
+    "WMIMNV.esp"
+   ],
+   "status": "installed"
+  },
+  {
+   "name": "Iron Sights Aligned",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Lines up iron sights on vanilla weapons.",
+   "steps": null,
+   "nexus": 81933,
+   "fomod": {
+    "Weapon Meshes": [
+     "Weapon Mesh Improvement Mod"
+    ],
+    "Additional Patches": [
+     "Yukichigai's Unofficial Patch"
+    ]
+   },
+   "nexusName": "Iron Sights Aligned",
+   "author": "Stentorious",
+   "version": "5.4",
+   "files": [
+    {
+     "name": "Iron Sights Aligned",
+     "version": "5.4",
+     "size": 1260619
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "NVMIM",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Fixes and optimizes many vanilla meshes.",
+   "steps": null,
+   "nexus": 74295,
+   "fomod": {},
+   "nexusName": "New Vegas Mesh Improvement Mod - NVMIM",
+   "author": "RoyBatty and SciRika",
+   "version": "1.14.hf3",
+   "files": [
+    {
+     "name": "New Vegas Mesh Improvement Mod",
+     "version": "1.14.hf2",
+     "size": 232208753
+    }
+   ],
+   "plugins": [
+    "NVMIM.esp"
+   ],
+   "status": "installed"
+  },
+  {
+   "name": "NVMIM YUP Patch",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Makes NVMIM and YUP agree.",
+   "steps": null,
+   "nexus": 79358,
+   "fomod": {},
+   "nexusName": "Viva New Vegas Resources",
+   "author": "ModdingLinked",
+   "version": "1.0",
+   "files": [
+    {
+     "name": "NVMIM - YUP Patch",
+     "version": "1.0",
+     "size": null
+    }
+   ],
+   "plugins": [
+    "NVMIM - YUP Patch.esp"
+   ],
+   "status": "installed"
+  },
+  {
+   "name": "Skinned Mesh Improvement Mod",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Fixes armor, character and creature meshes.",
+   "steps": null,
+   "nexus": 82042,
+   "fomod": {},
+   "nexusName": "skinned mesh improvement mod - redone redux remake retry revengeance retopology refridgerator",
+   "author": "team blackout",
+   "version": "29",
+   "files": [
+    {
+     "name": "skinned mesh imrpovment mod",
+     "version": "29",
+     "size": 221053935
+    }
+   ],
+   "plugins": [
+    "fixy crap ue.esp"
+   ],
+   "status": "installed"
+  },
+  {
+   "name": "PipBoyOn Node Fixes",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Fixes Pip-Boy nodes on the improved armor meshes.",
+   "steps": null,
+   "nexus": 81775,
+   "fomod": {},
+   "nexusName": "PipBoyOn Node Fixes",
+   "author": "Kiwi",
+   "version": "2.0",
+   "files": [
+    {
+     "name": "PipBoyOn Node Fixes SMIM",
+     "version": "2.0",
+     "size": 1084712
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "MAC-10",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "More model and collision fixes.",
+   "steps": null,
+   "nexus": 83815,
+   "fomod": {},
+   "nexusName": "Meshes and Collision - Totally Enhanced Nifs (MAC-TEN)",
+   "author": "Inthegrave",
+   "version": "16.0",
+   "files": [
+    {
+     "name": "MAC-10",
+     "version": "16.0",
+     "size": 193727931
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "ITEM",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Item and collectible model fixes.",
+   "steps": null,
+   "nexus": 85622,
+   "fomod": {},
+   "nexusName": "Items Transformed - Enhanced Meshes (ITEM)",
+   "author": "Inthegrave",
+   "version": "3.0",
+   "files": [
+    {
+     "name": "ITEM",
+     "version": "3.0",
+     "size": 2504669
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Climate Control NVSE",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Weather bug fixes.",
+   "steps": null,
+   "nexus": 77205,
+   "fomod": {},
+   "nexusName": "Climate Control NVSE",
+   "author": "doodlum",
+   "version": "1.0",
+   "files": [
+    {
+     "name": "Climate Control NVSE",
+     "version": "1.0",
+     "size": 48285
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Misc Audio Fixes",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Removes popping and distortion in some voice lines.",
+   "steps": null,
+   "nexus": 77073,
+   "fomod": {},
+   "nexusName": "Misc Audio Tweaks and Fixes",
+   "author": "spockthewok",
+   "version": "2.5",
+   "files": [
+    {
+     "name": "Assorted Voice Popping Fixes",
+     "version": "2.5",
+     "size": 14770472
+    },
+    {
+     "name": "Elijah Missing Distortion Fix",
+     "version": "1.0",
+     "size": 18251
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Alpha Rendering Tweaks",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Fixes broken transparency effects.",
+   "steps": null,
+   "nexus": 80316,
+   "fomod": {},
+   "nexusName": "Fallout Alpha Rendering Tweaks - NVSE",
+   "author": "Wall_SoGB",
+   "version": "2.5.2",
+   "files": [
+    {
+     "name": "Fallout Alpha Rendering Tweaks",
+     "version": "2.5.2",
+     "size": 172702
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "External Emittance Fix",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Fixes black particles.",
+   "steps": null,
+   "nexus": 80443,
+   "fomod": {},
+   "nexusName": "External Emittance Fix - NVSE",
+   "author": "Wall_SoGB",
+   "version": "1.31",
+   "files": [
+    {
+     "name": "External Emittance Fix",
+     "version": "1.31",
+     "size": 93420
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "LOD Fixes and Improvements",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Distant object fixes.",
+   "steps": null,
+   "nexus": 84171,
+   "fomod": {},
+   "nexusName": "LOD Fixes and Improvements - NVSE",
+   "author": "Wall_SoGB",
+   "version": "1.33",
+   "files": [
+    {
+     "name": "LOD Fixes and Improvements",
+     "version": "1.33",
+     "size": 190777
+    },
+    {
+     "name": "LOD Fixes and Improvements - INI",
+     "version": "1.33",
+     "size": 561
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "LOD Flicker Fix",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Stops distant objects flickering.",
+   "steps": null,
+   "nexus": 91705,
+   "fomod": {},
+   "nexusName": "LOD Flicker Fix - NVSE",
+   "author": "Pr0bability and WallSoGB",
+   "version": "1.2.1",
+   "files": [
+    {
+     "name": "LOD Flicker Fix - NVSE",
+     "version": "1.2.1",
+     "size": 83560
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Vanilla Plus Terrain",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Better terrain shading.",
+   "steps": null,
+   "nexus": 92519,
+   "fomod": {},
+   "nexusName": "Vanilla Plus Terrain",
+   "author": "Pr0bability",
+   "version": "1.0.2",
+   "files": [
+    {
+     "name": "Vanilla Plus Terrain",
+     "version": "1.0.2",
+     "size": 119993
+    },
+    {
+     "name": "Vanilla Plus Terrain - Textures",
+     "version": "1.0.2",
+     "size": 6588152
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Strip Lights Region Fix",
+   "category": "Bug Fixes",
+   "target": "data",
+   "enabled": true,
+   "why": "Strip lights show everywhere they should.",
+   "steps": null,
+   "nexus": 73596,
+   "fomod": {},
+   "nexusName": "Strip Lights Region Fix",
+   "author": "Nehred",
+   "version": "1.4.1",
+   "files": [
+    {
+     "name": "Strip Lights Region Fix",
+     "version": "1.4.1",
+     "size": 41953
+    }
+   ],
+   "plugins": [
+    "Strip Lights Region Fix.esm"
+   ],
+   "status": "installed"
+  },
+  {
+   "name": "The Mod Configuration Menu",
+   "category": "User Interface",
+   "target": "data",
+   "enabled": true,
+   "why": "FOMOD test: a small, widely used XML installer.",
+   "steps": null,
+   "nexus": 42507,
+   "fomod": {
+    "Overwrite start_menu.xml": [
+     "No"
+    ]
+   },
+   "nexusName": "The Mod Configuration Menu",
+   "author": "Pelinor",
+   "version": "1.5.1",
+   "files": [
+    {
+     "name": "The Mod Configuration Menu (XML FOMOD)",
+     "version": "1.5.1",
+     "size": 363453
+    }
+   ],
+   "plugins": [
+    "The Mod Configuration Menu.esp"
+   ],
+   "status": "installed"
+  },
+  {
+   "name": "JAM - Just Assorted Mods",
+   "category": "Gameplay",
+   "target": "data",
+   "enabled": true,
+   "why": "Small gameplay and HUD additions; registers an MCM menu.",
+   "steps": null,
+   "nexus": 66666,
+   "fomod": {},
+   "nexusName": "JAM - Just Assorted Mods",
+   "author": "yvileapsis and others",
+   "version": "4.6",
+   "files": [
+    {
+     "name": "Just Assorted Mods",
+     "version": "4.6",
+     "size": 4344000
+    }
+   ],
+   "plugins": [
+    "JustAssortedMods.esp"
+   ],
+   "status": "installed"
+  },
+  {
+   "name": "JAM VNV Configuration",
+   "category": "Gameplay",
+   "target": "data",
+   "enabled": true,
+   "why": "The guide's JAM settings.",
+   "steps": null,
+   "nexus": 79358,
+   "fomod": {},
+   "nexusName": "Viva New Vegas Resources",
+   "author": "ModdingLinked",
+   "version": "1.0",
+   "files": [
+    {
+     "name": "JAM - VNV Configuration",
+     "version": "1.0",
+     "size": 1450
+    }
+   ],
+   "plugins": [],
+   "status": "installed"
+  },
+  {
+   "name": "Interior Lighting Overhaul",
+   "category": "Lighting",
+   "target": "data",
+   "enabled": true,
+   "why": "FOMOD test: a FOMM package with options that depend on DLC.",
+   "steps": null,
+   "nexus": 35794,
+   "fomod": {},
+   "nexusName": "Interior Lighting Overhaul",
+   "author": "Sarge198 and Killergrimm",
+   "version": "6.9",
+   "files": [
+    {
+     "name": "Interior Lighting Overhaul 6-9",
+     "version": "6.9",
+     "size": 15254724
+    }
+   ],
+   "plugins": [
+    "Interior Lighting Overhaul - Core.esm",
+    "Interior Lighting Overhaul - L38PS.esm",
+    "Interior Lighting Overhaul - Ultimate Edition.esp"
+   ],
+   "status": "installed"
+  }
+ ]
+}

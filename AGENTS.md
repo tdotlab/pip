@@ -18,6 +18,11 @@ cargo clippy --workspace --all-targets   # keep it at zero warnings
 cargo fmt --all
 ```
 
+Desktop app (`app/`, see `docs/DESIGN.md`): Svelte 5 in plain JavaScript, no
+TypeScript. `npm run dev` serves it on port 1430; `npx tauri build --no-bundle`
+builds the exe. Keep the mocks in `src/lib/backend.js` and `codex.js` shaped
+like the real pip-core and Codex app-server data.
+
 ## Rules
 
 - All disk changes go through `pip-core::apply`; it backs up the profile first and
