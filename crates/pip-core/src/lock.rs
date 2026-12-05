@@ -1,6 +1,6 @@
 //! Lock files: a recipe resolved against Nexus into exact files.
 //!
-//! `pipnv plan` writes `<recipe>.lock.json`. `pipnv apply` installs only
+//! `pipmod plan` writes `<recipe>.lock.json`. `pipmod apply` installs only
 //! from a lock, so what gets installed is exactly what was reviewed. A lock
 //! remembers a hash of its recipe; editing the recipe makes the lock stale.
 

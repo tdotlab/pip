@@ -1,5 +1,5 @@
 // What Builder's edit to the recipe means, as the shell will report it after
-// diffing the recipe before and after the patch. Data from `pipnv mod`.
+// diffing the recipe before and after the patch. Data from `pipmod mod`.
 
 export const proposalVisuals = {
   adds: [

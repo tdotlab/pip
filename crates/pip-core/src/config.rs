@@ -3,7 +3,7 @@
 //! Key lookup order:
 //! 1. `NEXUS_API_KEY` environment variable.
 //! 2. Pip's own key file (`%APPDATA%\pip\nexus.key` on Windows), written by
-//!    `pipnv auth set`.
+//!    `pipmod auth set`.
 //! 3. Mod Organizer 2's Nexus login. MO2 2.5.x keeps the key in Windows
 //!    Credential Manager as a generic credential named `ModOrganizer2_APIKEY`,
 //!    stored as UTF-16 (see MO2's `settingsutilities.cpp`). So a person who
@@ -12,7 +12,7 @@
 //! MO2's development branch is moving to OAuth tokens
 //! (`ModOrganizer2_NEXUS_OAUTH_TOKENS`). Pip does not borrow those: refreshing
 //! them would act as MO2 and could log MO2 out. If only tokens are there, Pip
-//! says so and asks for `pipnv auth set`.
+//! says so and asks for `pipmod auth set`.
 
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -37,7 +37,7 @@ pub fn key_file() -> Result<PathBuf> {
     Ok(config_dir()?.join("nexus.key"))
 }
 
-/// Where the key came from, for `pipnv auth status`. Never the key itself.
+/// Where the key came from, for `pipmod auth status`. Never the key itself.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum KeySource {
     Env,
@@ -95,12 +95,12 @@ fn pick_key(
     if mo2_oauth {
         bail!(
             "Mod Organizer 2 is logged in to Nexus with its newer OAuth login, which Pip cannot use yet. \
-             Run `pipnv auth set` with a key from https://www.nexusmods.com/settings/api-keys"
+             Run `pipmod auth set` with a key from https://www.nexusmods.com/settings/api-keys"
         );
     }
     bail!(
         "no Nexus login found: connect to Nexus in Mod Organizer 2 (Settings > Nexus > Connect to Nexus), \
-         or run `pipnv auth set` with a key from https://www.nexusmods.com/settings/api-keys"
+         or run `pipmod auth set` with a key from https://www.nexusmods.com/settings/api-keys"
     )
 }
 

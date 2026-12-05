@@ -3,13 +3,13 @@
 ## Shape
 
 ```
-recipe.toml  --pipnv plan-->  recipe.lock.json  --pipnv apply-->  MO2 instance
+recipe.toml  --pipmod plan-->  recipe.lock.json  --pipmod apply-->  MO2 instance
  (human/agent)  (Nexus API)    (exact files)       (download, unpack, install)
 ```
 
 Judgment (which mods, which options) lives in the recipe and is made by a person
 or an agent. Everything after the recipe is deterministic code. The agent never
-writes MO2 files directly; the skill tells it to go through `pipnv`.
+writes MO2 files directly; the skill tells it to go through `pipmod`.
 
 ## Desktop app
 
@@ -78,7 +78,7 @@ steps and Install are locked.
 | `fomod` | Parse `ModuleConfig.xml` (UTF-8/UTF-16), resolve choices (recipe choices, else Required/Recommended defaults), evaluate flag/file dependencies (version ones are assumed met), copy files by priority. |
 | `plugins` | Read plugin headers (esplugin), order plugins (base masters, masters, then the rest; stable topological sort over the user's existing order), check masters and limits. |
 | `mo2` | Find and read instances (`ModOrganizer.ini`, Qt INI values), parse/merge/write `modlist.txt`, `plugins.txt`, `loadorder.txt`, `meta.ini`, download `.meta`; detect a running MO2. |
-| `apply` | The only writer. Order per run: refuse if MO2 runs; for each changed mod fetch, unpack to `pip/staging`, build the folder, swap it into `mods/`; copy game-root files with backup; save state after each mod; back up the profile; merge the modlist; rewrite plugin files; run the check. Also `health()` for `pipnv check` and `single_archive_lock()` for `pipnv install`. |
+| `apply` | The only writer. Order per run: refuse if MO2 runs; for each changed mod fetch, unpack to `pip/staging`, build the folder, swap it into `mods/`; copy game-root files with backup; save state after each mod; back up the profile; merge the modlist; rewrite plugin files; run the check. Also `health()` for `pipmod check` and `single_archive_lock()` for `pipmod install`. |
 | `view` | Read-only views for the app: the pack with each mod's install status, the load order with where each plugin comes from, setup facts (game, 4GB patch, MO2, xNVSE). |
 | `paths` | Case-insensitive path lookup and merge, path safety. |
 
@@ -94,7 +94,7 @@ scratch and is removed after a run.
 MO2's `modlist.txt` lists the highest-priority mod first. Pip writes its mods as
 a block at the top, in reverse recipe order, so later recipe entries win
 conflicts and Pip's pack overrides the user's own mods. A mod Pip installed
-earlier that has left the recipe is disabled (its folder is kept). `pipnv
+earlier that has left the recipe is disabled (its folder is kept). `pipmod
 install` uses partial mode, which adds one mod without disabling the rest.
 
 ## Testing

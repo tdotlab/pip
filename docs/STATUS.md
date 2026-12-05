@@ -9,14 +9,16 @@ live ChatGPT sign-in is untested.
 
 ## Verified
 
+The CLI was called `pipnv` during the live runs below.
+
 - Offline tests (`cargo test --workspace`), clippy clean.
 - Full install into a fake MO2 instance in tests: game-root xNVSE, a manual step,
   a two-file mod, a patch plugin, a FOMOD mod; second run is a no-op. Refuses
   non-New Vegas instances; a disabled game-root mod places nothing.
-- CLI smoke test with the real binary: `pipnv fomod` and `pipnv install` on a
+- CLI smoke test with the real binary: `pipmod fomod` and `pipmod install` on a
   `.7z` made by 7-Zip 26.03 (`7za.exe`), with a UTF-16 FOMOD, a wrapper folder,
   default and explicit choices, reinstall with a changed choice, bad-choice
-  error, `pipnv check`.
+  error, `pipmod check`.
 - Live Nexus, 2026-12-05, using MO2 2.5's stored login (read from Windows
   Credential Manager; a test also round-trips a credential written the way MO2
   writes it): `auth status` (v1 `users/validate`), `mod` (v1 mod info and
@@ -26,7 +28,7 @@ live ChatGPT sign-in is untested.
 
 - Real apply, 2026-12-05: the VNV utilities example without xNVSE into a fresh
   global MO2 2.5.2 instance made by MO2's wizard. 18 Premium downloads (zip and
-  7z), 17 mods installed, `pipnv check` consistent, a second apply a no-op, game
+  7z), 17 mods installed, `pipmod check` consistent, a second apply a no-op, game
   folder untouched. Nexus download links carry raw spaces in the file name; Pip
   percent-encodes them. JohnnyGuitar NVSE, which has no byte size, installed.
 - MO2 2.5.2 opened that instance: mods enabled in recipe order (top line of
@@ -78,7 +80,7 @@ live ChatGPT sign-in is untested.
 - Content list, 2026-12-05: the utilities example plus the guide's bug fixes
   (YUP, NVSE Plus, Stewie Tweaks, WMIM, Iron Sights Aligned, NVMIM, SMIM and
   the rest), MCM, JAM with the guide's JAM config, and Interior Lighting
-  Overhaul. 30 archives, 27 mods installed, `pipnv check` consistent with 23
+  Overhaul. 30 archives, 27 mods installed, `pipmod check` consistent with 23
   active plugins, a second apply a no-op. Mods dropped from the recipe (ML
   Utilities Checker, Weapon Animation Replacers) were disabled with folders
   kept. Iron Sights Aligned's installer defaulted to Vanilla meshes; the
@@ -190,7 +192,7 @@ against the real service:
 - Show unknown file sizes as unknown in `plan` and say the total is partial.
 - Decide whether a recipe should be able to set INI values in the profile
   (FalloutCustom.ini).
-- `pipnv fetch <recipe> [--mod NAME]`: download archives without installing, so
+- `pipmod fetch <recipe> [--mod NAME]`: download archives without installing, so
   an agent can inspect FOMOD options before the first apply.
 - Removing game-folder files when a game-root mod is disabled or leaves the
   recipe (today they stay).

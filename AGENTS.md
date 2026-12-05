@@ -1,7 +1,7 @@
 # Pip
 
 Fallout: New Vegas modlist builder for Mod Organizer 2. Rust workspace: the
-library `crates/pip-core` and the CLI `crates/pipnv` (binary `pipnv`).
+library `crates/pip-core` and the CLI `crates/pipmod` (binary `pipmod`).
 
 - Using Pip to build a modlist: follow `skills/pip/SKILL.md`.
 - Working on Pip itself: read `docs/ARCHITECTURE.md`, then `docs/STATUS.md` for

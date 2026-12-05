@@ -1,4 +1,4 @@
-//! `pipnv`: Pip's command line. Every command prints plain text, or JSON
+//! `pipmod`: Pip's command line. Every command prints plain text, or JSON
 //! with `--json` (for agents). Nothing here makes decisions; it calls
 //! pip-core and reports.
 
@@ -15,7 +15,7 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(name = "pipnv", version, about = "Pip: build Fallout: New Vegas modlists into Mod Organizer 2")]
+#[command(name = "pipmod", version, about = "Pip: build Fallout: New Vegas modlists into Mod Organizer 2")]
 struct Cli {
     /// Machine-readable output.
     #[arg(long, global = true)]
@@ -142,11 +142,11 @@ fn load_lock(path: &Path) -> Result<Lock> {
     }
     let lp = lock::lock_path(path);
     if !lp.is_file() {
-        bail!("no lock for {}; run `pipnv plan {}` first", path.display(), path.display());
+        bail!("no lock for {}; run `pipmod plan {}` first", path.display(), path.display());
     }
     let l = Lock::load(&lp)?;
     if l.is_stale(path)? {
-        bail!("{} changed since it was planned; run `pipnv plan {}` again", path.display(), path.display());
+        bail!("{} changed since it was planned; run `pipmod plan {}` again", path.display(), path.display());
     }
     Ok(l)
 }

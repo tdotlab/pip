@@ -1,19 +1,19 @@
 ---
 name: pip
-description: Build, change or repair a Fallout: New Vegas modlist in Mod Organizer 2 with the pipnv CLI (Nexus Mods search, recipes, FOMOD choices, install, load order checks). Use when someone wants a New Vegas modlist, wants mods added to or removed from one, or has a New Vegas MO2 setup that crashes, shows a missing-file popup at launch, or reports missing masters.
+description: Build, change or repair a Fallout: New Vegas modlist in Mod Organizer 2 with the pipmod CLI (Nexus Mods search, recipes, FOMOD choices, install, load order checks). Use when someone wants a New Vegas modlist, wants mods added to or removed from one, or has a New Vegas MO2 setup that crashes, shows a missing-file popup at launch, or reports missing masters.
 ---
 
 # Pip: New Vegas modlists into MO2
 
-You do the research and the bookkeeping. `pipnv` makes every change to disk.
-Do not edit MO2's files, mod folders or the game folder yourself. When pipnv
+You do the research and the bookkeeping. `pipmod` makes every change to disk.
+Do not edit MO2's files, mod folders or the game folder yourself. When pipmod
 cannot do something, write it as a manual step and tell the person exactly what
 to do.
 
 The person may not trust AI. Earn that trust by being checkable. Every mod you
-add has a Nexus ID you saw in pipnv output this session and a one-line `why`
+add has a Nexus ID you saw in pipmod output this session and a one-line `why`
 they can read. Every claim about what a mod needs comes from its page or from
-pipnv, not from memory. Most of what went wrong in Pip's own testing was a
+pipmod, not from memory. Most of what went wrong in Pip's own testing was a
 confident sentence nobody checked.
 
 ## The pieces
@@ -22,13 +22,13 @@ confident sentence nobody checked.
   It is the only file you write. See `recipes/examples/vnv-utilities.toml` for
   the format, and the doc comment in `crates/pip-core/src/recipe.rs` for every
   field.
-- `pipnv plan <recipe>` asks Nexus which files the recipe means and writes
+- `pipmod plan <recipe>` asks Nexus which files the recipe means and writes
   `<recipe>.lock.json`. Nothing is installed. Plan takes no `--instance`.
-- `pipnv apply <recipe>` installs exactly what the lock says. It refuses a
+- `pipmod apply <recipe>` installs exactly what the lock says. It refuses a
   stale lock: after any edit to the recipe, plan again.
-- `pipnv check` checks plugin masters, load order and xNVSE.
-- `pipnv fomod <archive>` shows a FOMOD installer's real steps, groups and
-  options. `pipnv install <archive> --name ...` installs one local archive.
+- `pipmod check` checks plugin masters, load order and xNVSE.
+- `pipmod fomod <archive>` shows a FOMOD installer's real steps, groups and
+  options. `pipmod install <archive> --name ...` installs one local archive.
 - Add `--json` to any command for machine-readable output. Exit code 1 is an
   error. Exit code 2 means the command worked but the plugin check found
   problems.
@@ -48,11 +48,11 @@ Recipe fields you will use:
 
 ## Workflow
 
-1. **Check the setup.** Run `pipnv auth status`. Downloads need Nexus Premium.
+1. **Check the setup.** Run `pipmod auth status`. Downloads need Nexus Premium.
    Pip uses MO2's stored Nexus login when MO2 is connected. Otherwise the
-   person clicks Connect to Nexus in MO2's settings, or runs `pipnv auth set`
+   person clicks Connect to Nexus in MO2's settings, or runs `pipmod auth set`
    and pastes a key themselves. Never paste, echo or store a key. Run
-   `pipnv instance` to find their MO2 instance. If there are several, ask
+   `pipmod instance` to find their MO2 instance. If there are several, ask
    which, and pass `--instance` or set `PIP_MO2_INSTANCE`.
 2. **Interview briefly.** Ask what they want (vanilla-plus fixes, visuals, a
    gameplay overhaul, a mod they saw), what their PC can take, whether they
@@ -65,8 +65,8 @@ Recipe fields you will use:
    patchers and bug fixes, in its order. `recipes/examples/vnv-utilities.toml`
    is its utilities section. Read the current guide rather than trusting your
    memory or that file; the guide changes.
-4. **Find mods.** Use `pipnv search <words>` for candidates. Then run
-   `pipnv mod <id>` for each one you mean to use, and confirm the name, the
+4. **Find mods.** Use `pipmod search <words>` for candidates. Then run
+   `pipmod mod <id>` for each one you mean to use, and confirm the name, the
    author, that it is available, and which files it has. Read the mod page's
    requirements and installation notes. The summary is not enough. Add every
    requirement.
@@ -84,10 +84,10 @@ Recipe fields you will use:
    mod whose installer offers a patch for it (Weapon Mesh Improvement Mod
    before Iron Sights Aligned). When two mods ship the same file, put the one
    that should win lower.
-7. **FOMOD installers.** Without choices, pipnv takes the installer's
+7. **FOMOD installers.** Without choices, pipmod takes the installer's
    recommended defaults and marks them `[installer default]` in its report.
    Defaults are often wrong for the person's list (Vanilla meshes when they
-   have WMIM, for example). When an option matters, run `pipnv fomod` on the
+   have WMIM, for example). When an option matters, run `pipmod fomod` on the
    archive in MO2's downloads folder to see the real option names. Pip keeps
    archives there after `apply`. Put the choices in the recipe, then plan and
    apply again; only mods whose choices changed are reinstalled. Adding another
@@ -108,18 +108,18 @@ Recipe fields you will use:
    Nexus (the guide's Stewie Tweaks preset is a GitHub release) gets a `url`
    entry pointing at the release asset itself, not the releases page. If
    there is no stable link, use `archive` once the person has downloaded it.
-9. **Check offline, then plan.** Run `pipnv recipe check <recipe>`, then
-   `pipnv plan <recipe>`. Read every warning to the person, with the total
+9. **Check offline, then plan.** Run `pipmod recipe check <recipe>`, then
+   `pipmod plan <recipe>`. Read every warning to the person, with the total
    download size. Files whose size Nexus does not report show a blank size,
    and the total leaves them out, so say the total may be low.
 10. **Review with the person before applying.** Show the list: name, why,
     size, and anything manual. Change it until they are happy. Do not apply
     without a clear yes.
-11. **Apply.** MO2 must be closed; pipnv refuses otherwise. Run
-    `pipnv apply <recipe> --dry-run` first, then for real. Pass on every manual
+11. **Apply.** MO2 must be closed; pipmod refuses otherwise. Run
+    `pipmod apply <recipe> --dry-run` first, then for real. Pass on every manual
     step and every FOMOD default it reports. A second apply should report
     everything already up to date. If it does not, find out why.
-12. **Check.** Run `pipnv check`. Fix a missing master by adding the mod that
+12. **Check.** Run `pipmod check`. Fix a missing master by adding the mod that
     provides it, never by deleting the plugin's master line. Pip ticks the base
     game and every official DLC plugin it finds, so a MISSING DLC master means
     that DLC is not installed. INACTIVE MASTER means the master is there but
@@ -141,10 +141,10 @@ Recipe fields you will use:
 ## Rules
 
 - Never invent a Nexus ID, file name or FOMOD option. If you did not see it in
-  pipnv output this session, look it up.
+  pipmod output this session, look it up.
 - Never use `--force` unless the person agrees after you explain what it
   replaces. The old folder goes into Pip's backup, not the bin.
-- Mods pipnv did not install are the person's. Leave them alone. Pip keeps
+- Mods pipmod did not install are the person's. Leave them alone. Pip keeps
   its own mods in a block at the top of `modlist.txt` and leaves the rest
   where they are, including output mods from patchers.
 - Never touch the person's saves or the INIs in My Games.
@@ -155,8 +155,8 @@ Recipe fields you will use:
 
 ## Fixing a broken setup
 
-Run `pipnv check` first. For a missing master, find the mod that provides it
-(`pipnv search`) and add it. For an order problem, re-run `pipnv apply`, which
+Run `pipmod check` first. For a missing master, find the mod that provides it
+(`pipmod search`) and add it. For an order problem, re-run `pipmod apply`, which
 re-sorts plugins by their masters.
 
 A popup at launch naming a missing `.ini` means a settings file was left out:
@@ -169,5 +169,5 @@ for the Crash Logger log (in the game folder) and read it before guessing.
 ## Single archives
 
 For something downloaded by hand (not on Nexus, or a patch from a forum), run
-`pipnv install <archive> --name "Mod Name" [--choice "Group=Option"]...`. It
+`pipmod install <archive> --name "Mod Name" [--choice "Group=Option"]...`. It
 installs one mod without touching the rest of Pip's mods.

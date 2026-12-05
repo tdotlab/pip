@@ -2,7 +2,7 @@
 //!
 //! A recipe says what a pack should contain and why. It never contains
 //! download URLs from Nexus or resolved file IDs unless the author pins
-//! them; `pipnv plan` resolves those into a lock file next to the recipe.
+//! them; `pipmod plan` resolves those into a lock file next to the recipe.
 //!
 //! ```toml
 //! [pack]

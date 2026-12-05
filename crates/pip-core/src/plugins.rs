@@ -112,7 +112,7 @@ pub fn order(plugins: &[PluginInfo], preferred: &[String]) -> Vec<String> {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CheckReport {
     pub active_count: usize,
-    /// Masters that are nowhere pipnv looks: game Data, enabled mods, overwrite.
+    /// Masters that are nowhere pipmod looks: game Data, enabled mods, overwrite.
     pub missing_masters: Vec<(String, String)>,
     /// Masters whose file is there but which are not ticked (often DLC).
     pub inactive_masters: Vec<(String, String)>,

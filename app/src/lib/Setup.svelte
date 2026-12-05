@@ -6,7 +6,7 @@
 
   const s = $derived(app.setup);
   const n = $derived(app.nexus);
-  const via = { MO2: "through Mod Organizer's login", file: "with a key saved by pipnv", env: "with the NEXUS_API_KEY variable" };
+  const via = { MO2: "through Mod Organizer's login", file: "with a key saved by pipmod", env: "with the NEXUS_API_KEY variable" };
   const instanceItems = $derived(
     app.instances.map(([name, path]) => ({ label: name, hint: path, checked: name === s?.mo2.instance, onselect: () => chooseInstance(name) })),
   );

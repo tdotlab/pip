@@ -562,7 +562,7 @@ pub fn health(inst: &Instance, profile: Option<&str>) -> Result<HealthReport> {
     Ok(HealthReport { profile: profile.name, plugins: check, warnings })
 }
 
-/// Shorthand for `pipnv install`: one local archive as one mod.
+/// Shorthand for `pipmod install`: one local archive as one mod.
 pub fn single_archive_lock(
     archive: &Path,
     name: &str,

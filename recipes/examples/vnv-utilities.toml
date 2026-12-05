@@ -2,8 +2,8 @@
 # as a Pip recipe. It is a starting point, not a finished pack: the guide is the
 # authority, and its order and file choices change. Every Nexus ID below was
 # checked against Nexus when this file was written; check again with
-# `pipnv mod <id>` before relying on it. Names here are only MO2 folder
-# labels; `pipnv plan` prints each mod's real Nexus name.
+# `pipmod mod <id>` before relying on it. Names here are only MO2 folder
+# labels; `pipmod plan` prints each mod's real Nexus name.
 #
 # Order matters: later mods win file conflicts in MO2.
 

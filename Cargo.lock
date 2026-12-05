@@ -613,7 +613,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pipnv"
+name = "pipmod"
 version = "0.1.0"
 dependencies = [
  "anyhow",

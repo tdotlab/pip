@@ -1,18 +1,23 @@
 # Decisions
 
-**The core needs no agent of its own.** `pip-core` and `pipnv` are
+**The core needs no agent of its own.** `pip-core` and `pipmod` are
 deterministic, with a skill for existing agents (Claude Code, Codex, Hermes),
 and a person can drive them with no AI at all. Judgment stays in a readable
 recipe; the rest is code that can be tested. The desktop app's Builder (below)
 is the one agent Pip ships, and the CLI does not depend on it.
 
-**Rust.** One static `pipnv.exe`, no runtime to install on a gamer's PC, good
+**Rust.** One static `pipmod.exe`, no runtime to install on a gamer's PC, good
 crates for the hard parts (`esplugin` from the LOOT project for plugin headers,
 `zip`, `roxmltree`, `ureq`).
 
-**The binary is `pipnv`, not `pip`.** `pip` collides with Python's package
-manager on PATH. Renaming is one line in `crates/pipnv/Cargo.toml` if that ever
-stops mattering.
+**The product is Pip, the command is `pipmod`.** Plain `pip` is Python's package
+manager on PATH. The command was `pipnv` until 2026-12-05: it read as a typo of
+`pipenv`, another Python package tool, and tied Pip to New Vegas. Nothing named
+`pipmod` was found on PyPI, crates.io or npm that day, and GitHub showed only
+small unrelated repos (not trademark clearance). The product name stays while
+Pip is for private use. Revisit it before a public audience, since searches for
+"pip" are crowded by Python. Pip-Boy is Bethesda's: keep the word and their art
+out of Pip's branding.
 
 **Recipe, then lock, then apply.** Planning talks to Nexus; applying installs only
 what the lock says and refuses a stale one. The person can review a plan before
@@ -41,7 +46,7 @@ the user's API key in Windows Credential Manager; Pip reads it when no key of
 its own is set, so a person who connected MO2 to Nexus has nothing to set up.
 MO2's development branch moves to OAuth tokens. Pip does not use those:
 refreshing them would act as MO2 and could log MO2 out. With only tokens, Pip
-asks for `pipnv auth set`. Proper fix later: Pip's own Nexus SSO/OAuth login.
+asks for `pipmod auth set`. Proper fix later: Pip's own Nexus SSO/OAuth login.
 
 **Pip places programs, it never runs them.** A patcher that works from the game
 folder (the 4GB patcher) is installed with `target = "game-root"` and followed

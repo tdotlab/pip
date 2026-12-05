@@ -1,15 +1,15 @@
 # Pip
 
 Pip builds Fallout: New Vegas modlists into Mod Organizer 2. It is a plain
-command-line tool, `pipnv`, that does everything deterministic: Nexus lookups,
+command-line tool, `pipmod`, that does everything deterministic: Nexus lookups,
 downloads, unpacking, FOMOD installers, MO2's mod list and plugin order, and
 checks. An AI agent (Claude Code, Codex, Hermes, anything that can run a
 command) can drive it through the skill in `skills/pip/`. A person can also use
 it directly with no AI involved.
 
 The modlist itself is a readable TOML **recipe**: which mods, in what order, and
-why each one is there. `pipnv plan` turns it into an exact lock file;
-`pipnv apply` installs only what the lock says. Nothing touches disk until you
+why each one is there. `pipmod plan` turns it into an exact lock file;
+`pipmod apply` installs only what the lock says. Nothing touches disk until you
 apply, and every apply backs up the MO2 profile first.
 
 ## Requirements
@@ -17,7 +17,7 @@ apply, and every apply backs up the MO2 profile first.
 - Windows, Fallout: New Vegas, and Mod Organizer 2 (portable or global instance).
 - A Nexus Mods account. Downloading through the API needs **Premium**.
 - [7-Zip](https://www.7-zip.org/) for .7z and .rar archives (zip is built in).
-  Pip finds it next to `pipnv.exe`, on PATH, in Program Files, or at
+  Pip finds it next to `pipmod.exe`, on PATH, in Program Files, or at
   `PIP_SEVENZIP`. The standalone `7za.exe` cannot open RAR; use the full `7z.exe`.
 
 ## Build
@@ -26,28 +26,28 @@ apply, and every apply backs up the MO2 profile first.
 cargo build --release
 ```
 
-The binary is `target/release/pipnv.exe`, a single file.
+The binary is `target/release/pipmod.exe`, a single file.
 
 ## Use
 
 Nexus login: if Mod Organizer 2 is connected to Nexus (Settings > Nexus >
 Connect to Nexus), Pip uses that login and there is nothing to set up. Otherwise
-`pipnv auth set` stores a key from https://www.nexusmods.com/settings/api-keys
+`pipmod auth set` stores a key from https://www.nexusmods.com/settings/api-keys
 in `%APPDATA%\pip\nexus.key`. `NEXUS_API_KEY` overrides both. Downloads through
 the API need Nexus Premium.
 
 ```powershell
-pipnv auth status                   # which Nexus login Pip found, and whether it is Premium
-pipnv instance                      # which MO2 instance and profile Pip will use
-pipnv search "tick fix"             # find mods
-pipnv mod 66537                     # check a mod and its files before using it
-pipnv recipe check my-list.toml     # validate a recipe offline
-pipnv plan my-list.toml             # resolve against Nexus, write my-list.lock.json
-pipnv apply my-list.toml --dry-run  # what would happen
-pipnv apply my-list.toml            # do it (close MO2 first)
-pipnv check                         # masters, plugin order, xNVSE
-pipnv fomod some-archive.7z         # show an archive's installer options
-pipnv install some-archive.7z --name "Some Mod" --choice "Version=Full"
+pipmod auth status                   # which Nexus login Pip found, and whether it is Premium
+pipmod instance                      # which MO2 instance and profile Pip will use
+pipmod search "tick fix"             # find mods
+pipmod mod 66537                     # check a mod and its files before using it
+pipmod recipe check my-list.toml     # validate a recipe offline
+pipmod plan my-list.toml             # resolve against Nexus, write my-list.lock.json
+pipmod apply my-list.toml --dry-run  # what would happen
+pipmod apply my-list.toml            # do it (close MO2 first)
+pipmod check                         # masters, plugin order, xNVSE
+pipmod fomod some-archive.7z         # show an archive's installer options
+pipmod install some-archive.7z --name "Some Mod" --choice "Version=Full"
 ```
 
 Every command takes `--json`. Choose the instance with `--instance <path or
@@ -90,7 +90,7 @@ states. In that preview, a message containing "limit" shows the usage-limit card
 
 ```
 crates/pip-core   the library: recipe, lock, nexus, archive, fomod, layout, mo2, plugins, apply
-crates/pipnv      the CLI
+crates/pipmod      the CLI
 app/              desktop app (Svelte front end, Tauri shell in app/src-tauri)
 skills/pip        the agent skill
 recipes/examples  example recipes

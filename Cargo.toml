@@ -1,4 +1,4 @@
 [workspace]
 resolver = "3"
-members = ["crates/pip-core", "crates/pipnv"]
+members = ["crates/pip-core", "crates/pipmod"]
 exclude = ["app/src-tauri"]

@@ -125,7 +125,7 @@ pub fn detect(extracted: &Path, subdir: Option<&str>) -> Result<(Layout, Vec<Str
         {
             let at = rel(extracted, &cur);
             bail!(
-                "this archive uses a C# script installer ({}), which pipnv cannot run. \
+                "this archive uses a C# script installer ({}), which pipmod cannot run. \
                  Pick another file on the mod page (one with an XML FOMOD or no installer), \
                  make the mod a manual step, or, if installing a whole folder is really \
                  right, set `subdir = \"{at}\"` or a folder under it",
