@@ -20,8 +20,8 @@ writes MO2 files directly; the skill tells it to go through `pipnv`.
 | `nexus` | Nexus API: v1 REST (`apikey` header) for user, mod, files, download links; v2 GraphQL for search. Downloads stream to `.part` and are size-checked. Implements `Remote`. |
 | `config` | Nexus API key: `NEXUS_API_KEY`, else `%APPDATA%\pip\nexus.key`, else MO2's stored login (Windows Credential Manager, `ModOrganizer2_APIKEY`, UTF-16). |
 | `archive` | Unpack: zip natively (path-traversal safe), everything else through 7-Zip. |
-| `layout` | Decide what in an extracted archive is the Data root: a FOMOD, a `Data` folder, a single wrapper folder, or files as-is. |
-| `fomod` | Parse `ModuleConfig.xml` (UTF-8/UTF-16), resolve choices (recipe choices, else Required/Recommended defaults), evaluate flag/file dependencies, copy files by priority. |
+| `layout` | Decide what in an extracted archive is the Data root: a FOMOD, a `Data` folder, a single wrapper folder, or files as-is. Unpacks FOMM `.fomod` packages; refuses C# script installers unless `subdir` names a folder. |
+| `fomod` | Parse `ModuleConfig.xml` (UTF-8/UTF-16), resolve choices (recipe choices, else Required/Recommended defaults), evaluate flag/file dependencies (version ones are assumed met), copy files by priority. |
 | `plugins` | Read plugin headers (esplugin), order plugins (base masters, masters, then the rest; stable topological sort over the user's existing order), check masters and limits. |
 | `mo2` | Find and read instances (`ModOrganizer.ini`, Qt INI values), parse/merge/write `modlist.txt`, `plugins.txt`, `loadorder.txt`, `meta.ini`, download `.meta`; detect a running MO2. |
 | `apply` | The only writer. Order per run: refuse if MO2 runs; for each changed mod fetch, unpack to `pip/staging`, build the folder, swap it into `mods/`; copy game-root files with backup; save state after each mod; back up the profile; merge the modlist; rewrite plugin files; run the check. Also `health()` for `pipnv check` and `single_archive_lock()` for `pipnv install`. |

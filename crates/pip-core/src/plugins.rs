@@ -112,7 +112,10 @@ pub fn order(plugins: &[PluginInfo], preferred: &[String]) -> Vec<String> {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CheckReport {
     pub active_count: usize,
+    /// Masters that are nowhere pipnv looks: game Data, enabled mods, overwrite.
     pub missing_masters: Vec<(String, String)>,
+    /// Masters whose file is there but which are not ticked (often DLC).
+    pub inactive_masters: Vec<(String, String)>,
     pub misordered: Vec<(String, String)>,
     pub unreadable: Vec<(String, String)>,
     pub warnings: Vec<String>,
@@ -120,7 +123,10 @@ pub struct CheckReport {
 
 impl CheckReport {
     pub fn is_clean(&self) -> bool {
-        self.missing_masters.is_empty() && self.misordered.is_empty() && self.unreadable.is_empty()
+        self.missing_masters.is_empty()
+            && self.inactive_masters.is_empty()
+            && self.misordered.is_empty()
+            && self.unreadable.is_empty()
     }
 }
 
@@ -137,6 +143,7 @@ pub fn check(active_in_order: &[String], infos: &HashMap<String, PluginInfo>) ->
         };
         for m in &info.masters {
             match pos.get(&m.to_lowercase()) {
+                None if infos.contains_key(&m.to_lowercase()) => r.inactive_masters.push((name.clone(), m.clone())),
                 None => r.missing_masters.push((name.clone(), m.clone())),
                 Some(mp) if *mp > i => r.misordered.push((name.clone(), m.clone())),
                 _ => {}
@@ -227,6 +234,19 @@ pub(crate) mod tests {
         let preferred = vec!["User.esp".to_string(), "Patch.esp".into(), "Later.esp".into(), "Big.esm".into()];
         let o = order(&ps, &preferred);
         assert_eq!(o, vec!["FalloutNV.esm", "DeadMoney.esm", "Big.esm", "User.esp", "Later.esp", "Patch.esp"]);
+    }
+
+    #[test]
+    fn check_tells_an_unticked_master_from_a_missing_one() {
+        let infos: HashMap<String, PluginInfo> =
+            [info("DeadMoney.esm", true, &[]), info("A.esp", false, &["DeadMoney.esm", "Gone.esm"])]
+                .into_iter()
+                .map(|i| (i.name.to_lowercase(), i))
+                .collect();
+        let r = check(&["A.esp".to_string()], &infos);
+        assert_eq!(r.inactive_masters, vec![("A.esp".to_string(), "DeadMoney.esm".to_string())]);
+        assert_eq!(r.missing_masters, vec![("A.esp".to_string(), "Gone.esm".to_string())]);
+        assert!(!r.is_clean());
     }
 
     #[test]

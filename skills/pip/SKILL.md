@@ -57,6 +57,14 @@ Nexus ID you looked up this session and a one-line `why` they can read.
    choices in the recipe: `fomod = { "Group" = ["Option"] }` and plan and apply
    again. Only mods whose choices changed are reinstalled. If the person already
    has the archive, run `pipnv fomod` on it before the first apply.
+   An installer sees the game, the person's enabled mods and recipe mods listed
+   above it, so put a mod after anything it offers a patch for. Adding that
+   other mod later does not re-run it: change its choices, or have the person
+   delete its mod folder, then apply.
+   If pipnv refuses a C# script installer, look for another file on the mod page
+   or make the mod a manual step. Set `subdir` only when you have looked inside
+   and know that one folder is a complete install. `subdir` also picks among
+   several `.fomod` packages.
 7. **Check offline, then plan.** `pipnv recipe check <recipe>`, then
    `pipnv plan <recipe>`. Read the warnings out to the person, with the total
    download size.
@@ -67,7 +75,9 @@ Nexus ID you looked up this session and a one-line `why` they can read.
    `pipnv apply <recipe> --dry-run` first, then for real. Pass on every manual
    step and FOMOD default it reports.
 10. **Check.** `pipnv check`. Fix missing masters by adding the master's mod,
-    never by deleting the plugin's master line. Report anything left.
+    never by deleting the plugin's master line. INACTIVE MASTER means the file is
+    there but not ticked, usually DLC on a fresh profile: ask the person to tick
+    it in MO2's plugin list. Report anything left.
 
 ## Rules
 

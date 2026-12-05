@@ -1,6 +1,8 @@
 //! Working out what an extracted archive is: a FOMOD installer, a plain
 //! Data-folder mod (possibly wrapped in extra folders), or files for the
-//! game root.
+//! game root. Old FOMM packages (a `.fomod` file inside the download) are
+//! unpacked on the way; C# script installers are refused, because installing
+//! their whole archive would not be what the script does.
 
 use anyhow::{Result, bail};
 use std::fs;
@@ -74,15 +76,41 @@ fn fomod_config(dir: &Path) -> Option<PathBuf> {
     crate::paths::find_ci(dir, "fomod/ModuleConfig.xml").filter(|p| p.is_file())
 }
 
-/// Detect the layout under `extracted`. `subdir` (from the recipe) forces
-/// the starting point. Returns the layout plus notes on what was guessed.
+fn script_installer(dir: &Path) -> Option<PathBuf> {
+    crate::paths::find_ci(dir, "fomod/script.cs").filter(|p| p.is_file())
+}
+
+fn is_package(p: &Path) -> bool {
+    p.is_file() && ext_of(p) == "fomod"
+}
+
+/// Extract a FOMM package next to itself. `extracted` trees are scratch, so
+/// writing into one is harmless.
+fn unpack(base: &Path, package: &Path, notes: &mut Vec<String>) -> Result<PathBuf> {
+    let name = package.file_name().unwrap().to_string_lossy();
+    let dest = package.with_file_name(format!("{name}.pip-unpacked"));
+    crate::archive::extract(package, &dest)?;
+    notes.push(format!("unpacked the FOMM package {}", rel(base, package)));
+    Ok(dest)
+}
+
+/// Detect the layout under `extracted`, which must be a scratch directory.
+/// `subdir` (from the recipe) forces the starting point: a folder, or one of
+/// several `.fomod` packages. Naming a folder also means "install this even if
+/// it came with a script installer". Returns the layout plus notes on what was
+/// guessed.
 pub fn detect(extracted: &Path, subdir: Option<&str>) -> Result<(Layout, Vec<String>)> {
     let mut notes = Vec::new();
+    let mut forced_folder = false;
     let mut cur = match subdir {
         Some(s) => {
             crate::paths::check_relative(s)?;
             match crate::paths::find_ci(extracted, s) {
-                Some(p) if p.is_dir() => p,
+                Some(p) if p.is_dir() => {
+                    forced_folder = true;
+                    p
+                }
+                Some(p) if is_package(&p) => unpack(extracted, &p, &mut notes)?,
                 _ => bail!("subdir \"{s}\" not found in the archive"),
             }
         }
@@ -91,6 +119,18 @@ pub fn detect(extracted: &Path, subdir: Option<&str>) -> Result<(Layout, Vec<Str
     for _ in 0..8 {
         if let Some(config) = fomod_config(&cur) {
             return Ok((Layout::Fomod { root: cur, config }, notes));
+        }
+        if let Some(script) = script_installer(&cur)
+            && !forced_folder
+        {
+            let at = rel(extracted, &cur);
+            bail!(
+                "this archive uses a C# script installer ({}), which pipnv cannot run. \
+                 Pick another file on the mod page (one with an XML FOMOD or no installer), \
+                 make the mod a manual step, or, if installing a whole folder is really \
+                 right, set `subdir = \"{at}\"` or a folder under it",
+                rel(extracted, &script)
+            );
         }
         if looks_like_data(&cur) {
             return Ok((Layout::Data { root: cur }, notes));
@@ -103,6 +143,18 @@ pub fn detect(extracted: &Path, subdir: Option<&str>) -> Result<(Layout, Vec<Str
             continue;
         }
         let (dirs, files) = entries(&cur);
+        let packages: Vec<&PathBuf> = files.iter().filter(|f| is_package(f)).collect();
+        match packages.as_slice() {
+            [] => {}
+            [one] => {
+                cur = unpack(extracted, one, &mut notes)?;
+                continue;
+            }
+            many => bail!(
+                "the archive holds several FOMM packages ({}); set `subdir` to the one to install",
+                many.iter().map(|p| rel(extracted, p)).collect::<Vec<_>>().join(", ")
+            ),
+        }
         let meaningful_files = files.iter().filter(|f| !NOISE_EXTS.contains(&ext_of(f).as_str())).count();
         if dirs.len() == 1 && meaningful_files == 0 {
             cur = dirs[0].clone();
@@ -181,6 +233,69 @@ mod tests {
         touch(t.path(), "xnvse/nvse_loader.exe");
         touch(t.path(), "xnvse/Data/NVSE/x.txt");
         assert_eq!(detect_game_root(t.path(), None).unwrap(), t.path().join("xnvse"));
+    }
+
+    #[test]
+    fn script_installer_is_refused_unless_a_folder_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        touch(t.path(), "Wrapper/FOMOD/Script.cs");
+        touch(t.path(), "Wrapper/Option A/meshes/a.nif");
+        let err = detect(t.path(), None).unwrap_err().to_string();
+        assert!(err.contains("script installer") && err.contains("subdir = \"Wrapper\""), "{err}");
+        let (l, _) = detect(t.path(), Some("Wrapper/Option A")).unwrap();
+        assert_eq!(l, Layout::Data { root: t.path().join("Wrapper/Option A") });
+        // The suggested override works even at the archive's top level.
+        assert!(detect(t.path(), Some(".")).is_ok());
+    }
+
+    #[test]
+    fn script_beside_plugins_is_still_refused() {
+        let t = tempfile::tempdir().unwrap();
+        touch(t.path(), "fomod/script.cs");
+        touch(t.path(), "a.esp");
+        assert!(detect(t.path(), None).is_err());
+    }
+
+    #[test]
+    fn xml_installer_wins_over_a_script() {
+        let t = tempfile::tempdir().unwrap();
+        touch(t.path(), "fomod/script.cs");
+        touch(t.path(), "fomod/ModuleConfig.xml");
+        assert!(matches!(detect(t.path(), None).unwrap().0, Layout::Fomod { .. }));
+    }
+
+    fn package(root: &Path, name: &str, entries: &[(&str, &[u8])]) {
+        crate::archive::tests::make_zip(&root.join(name), entries);
+    }
+
+    #[test]
+    fn unpacks_a_fomm_package_beside_a_readme() {
+        let t = tempfile::tempdir().unwrap();
+        touch(t.path(), "readme.txt");
+        package(t.path(), "Mod.fomod", &[("fomod/ModuleConfig.xml", b"<config/>"), ("core/a.esp", b"x")]);
+        let (l, notes) = detect(t.path(), None).unwrap();
+        let Layout::Fomod { root, config } = l else { panic!("{l:?}") };
+        assert!(config.is_file() && root.join("core/a.esp").is_file());
+        assert!(notes[0].contains("unpacked") && notes[0].contains("Mod.fomod"), "{notes:?}");
+    }
+
+    #[test]
+    fn several_packages_need_a_subdir_naming_one() {
+        let t = tempfile::tempdir().unwrap();
+        package(t.path(), "A.fomod", &[("a.esp", b"x")]);
+        package(t.path(), "B.fomod", &[("b.esp", b"x")]);
+        let err = detect(t.path(), None).unwrap_err().to_string();
+        assert!(err.contains("A.fomod") && err.contains("B.fomod"), "{err}");
+        let (l, _) = detect(t.path(), Some("b.fomod")).unwrap();
+        let Layout::Data { root } = l else { panic!("{l:?}") };
+        assert!(root.join("b.esp").is_file());
+    }
+
+    #[test]
+    fn choosing_a_package_does_not_override_its_script() {
+        let t = tempfile::tempdir().unwrap();
+        package(t.path(), "A.fomod", &[("fomod/script.cs", b"x"), ("a.esp", b"x")]);
+        assert!(detect(t.path(), Some("A.fomod")).is_err());
     }
 
     #[test]

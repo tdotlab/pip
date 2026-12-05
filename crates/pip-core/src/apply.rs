@@ -101,6 +101,50 @@ fn human(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
 }
 
+/// What a FOMOD installer sees while one mod of a pack is installed: the
+/// game, the profile's other enabled mods, and the pack's mods listed before
+/// this one. It depends on recipe order, not on what an earlier run left.
+struct DataView {
+    base: Vec<PathBuf>,
+    earlier: Vec<PathBuf>,
+    /// Lowercase names of plugins the profile has ticked.
+    ticked: HashSet<String>,
+}
+
+impl DataView {
+    /// `replaced` holds lowercase names of mods this run installs or disables.
+    fn new(inst: &Instance, profile: &Profile, replaced: &HashSet<String>) -> Result<DataView> {
+        let mut base: Vec<PathBuf> = inst.game_data().into_iter().collect();
+        for e in profile.modlist()? {
+            if e.state == ModState::Enabled && !replaced.contains(&e.name.to_lowercase()) {
+                base.push(inst.mods_dir.join(&e.name));
+            }
+        }
+        base.push(inst.overwrite_dir.clone());
+        let mut ticked: HashSet<String> = profile.active_plugins()?.iter().map(|s| s.to_lowercase()).collect();
+        if ticked.is_empty() {
+            // Same assumption `update_plugins` makes when it writes the list.
+            ticked.extend(plugins::BASE_MASTERS.iter().map(|s| s.to_lowercase()));
+        }
+        Ok(DataView { base, earlier: Vec::new(), ticked })
+    }
+
+    fn state(&self, file: &str) -> FileState {
+        if crate::paths::check_relative(file).is_err() {
+            return FileState::Missing;
+        }
+        let has = |dirs: &[PathBuf]| dirs.iter().any(|d| crate::paths::find_ci(d, file).is_some());
+        let from_pack = has(&self.earlier);
+        if !from_pack && !has(&self.base) {
+            return FileState::Missing;
+        }
+        let lower = file.to_lowercase();
+        let is_plugin = lower.ends_with(".esp") || lower.ends_with(".esm");
+        // Pip ticks every plugin of the mods it installs.
+        if !is_plugin || from_pack || self.ticked.contains(&lower) { FileState::Active } else { FileState::Inactive }
+    }
+}
+
 /// Make sure every archive of `m` is on disk; returns their paths.
 fn fetch(
     m: &LockedMod,
@@ -171,14 +215,12 @@ fn install_data_mod(
     m: &LockedMod,
     archives: &[PathBuf],
     staging: &Path,
-    active: &HashSet<String>,
+    view: &DataView,
     report: &mut Report,
 ) -> Result<PathBuf> {
     let out = staging.join("__out");
     fs::create_dir_all(&out)?;
-    let file_state = |f: &str| {
-        if active.contains(&f.to_lowercase()) { FileState::Active } else { FileState::Missing }
-    };
+    let file_state = |f: &str| view.state(f);
     for (i, a) in archives.iter().enumerate() {
         let ex = staging.join(format!("x{i}"));
         crate::archive::extract(a, &ex)?;
@@ -328,10 +370,29 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
     let stamp = crate::paths::timestamp();
     let backup = inst.pip_dir().join("backups").join(&stamp);
     let staging_root = inst.pip_dir().join("staging");
-    let active: HashSet<String> = profile.active_plugins()?.iter().map(|s| s.to_lowercase()).collect();
+    let in_lock: HashSet<String> = lock.mods.iter().map(|m| m.name.to_lowercase()).collect();
+    // Mods an earlier run installed that have left the pack.
+    let previously: HashSet<String> = if opts.partial {
+        HashSet::new()
+    } else {
+        state
+            .mods
+            .iter()
+            .filter(|(k, r)| r.target == Target::Data && !in_lock.contains(*k))
+            .map(|(k, _)| k.clone())
+            .collect()
+    };
+    let mut replaced = previously.clone();
+    replaced.extend(lock.mods.iter().filter(|m| m.target == Target::Data).map(|m| m.name.to_lowercase()));
+    let mut view = DataView::new(inst, &profile, &replaced)?;
 
-    for m in &lock.mods {
+    for (index, m) in lock.mods.iter().enumerate() {
         let key = m.name.to_lowercase();
+        view.earlier = lock.mods[..index]
+            .iter()
+            .filter(|m| m.target == Target::Data && m.enabled)
+            .map(|m| inst.mods_dir.join(&m.name))
+            .collect();
         if m.target == Target::Manual {
             report.manual.push(ManualStep {
                 name: m.name.clone(),
@@ -381,7 +442,8 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
         fs::create_dir_all(&staging)?;
         match m.target {
             Target::Data => {
-                let out = install_data_mod(m, &archives, &staging, &active, &mut report)?;
+                let out = install_data_mod(m, &archives, &staging, &view, &mut report)
+                    .with_context(|| format!("installing {}", m.name))?;
                 if foreign {
                     let b = backup.join("mods").join(&m.name);
                     fs::create_dir_all(b.parent().unwrap())?;
@@ -431,17 +493,6 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
     report.backup = Some(backup.clone());
     let data_mods: Vec<&LockedMod> = lock.mods.iter().filter(|m| m.target == Target::Data).collect();
     let managed: Vec<(String, bool)> = data_mods.iter().map(|m| (m.name.clone(), m.enabled)).collect();
-    let in_lock: HashSet<String> = lock.mods.iter().map(|m| m.name.to_lowercase()).collect();
-    let previously: HashSet<String> = if opts.partial {
-        HashSet::new()
-    } else {
-        state
-            .mods
-            .iter()
-            .filter(|(k, r)| r.target == Target::Data && !in_lock.contains(*k))
-            .map(|(k, _)| k.clone())
-            .collect()
-    };
     for k in &previously {
         report.notes.push(format!("{}: no longer in the pack; disabled, folder kept", state.mods[k].name));
     }
@@ -681,6 +732,48 @@ mod tests {
 
         let h = health(&inst, None).unwrap();
         assert!(h.plugins.is_clean() && h.warnings.is_empty(), "{h:?}");
+    }
+
+    #[test]
+    fn installers_see_the_game_and_earlier_pack_mods_on_a_first_apply() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        write_plugin(&t.path().join("game/Data/Unticked.esm"), true, &["FalloutNV.esm"]);
+        // A profile nothing has written yet: the base masters count as ticked.
+        fs::write(inst.base_dir.join("profiles/Default/plugins.txt"), "").unwrap();
+
+        let option = |name: &str, file: &str, state: &str| {
+            format!(
+                r#"<plugin name="{name}"><description/><files><file source="x.txt" destination="{name}.txt"/></files>
+                <typeDescriptor><dependencyType><defaultType name="Optional"/><patterns><pattern>
+                <dependencies><fileDependency file="{file}" state="{state}"/></dependencies><type name="Recommended"/>
+                </pattern></patterns></dependencyType></typeDescriptor></plugin>"#
+            )
+        };
+        let xml = format!(
+            r#"<config><installSteps><installStep name="S"><optionalFileGroups><group name="G" type="SelectAny">
+            <plugins order="Explicit">{}{}{}{}{}</plugins></group></optionalFileGroups></installStep></installSteps></config>"#,
+            option("game", "FalloutNV.esm", "Active"),
+            option("earlier", "Base.esm", "Active"),
+            option("unticked", "Unticked.esm", "Inactive"),
+            option("loose", "textures\\a.dds", "Active"),
+            option("later", "Later.esp", "Active"),
+        );
+        let base = plugin_bytes(true, &["FalloutNV.esm"]);
+        let later = plugin_bytes(false, &["FalloutNV.esm"]);
+        let a = t.path().join("base.zip");
+        make_zip(&a, &[("Base.esm", &base), ("textures/a.dds", b"t")]);
+        let b = t.path().join("f.zip");
+        make_zip(&b, &[("fomod/ModuleConfig.xml", xml.as_bytes()), ("x.txt", b"x")]);
+        let c = t.path().join("later.zip");
+        make_zip(&c, &[("Later.esp", &later)]);
+
+        let mut lock = single_archive_lock(&a, "Base", BTreeMap::new(), None).unwrap();
+        for (path, name) in [(&b, "Installer"), (&c, "Later")] {
+            lock.mods.extend(single_archive_lock(path, name, BTreeMap::new(), None).unwrap().mods);
+        }
+        let r = apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        assert_eq!(r.fomod[0].choices[0].selected, vec!["game", "earlier", "unticked", "loose"]);
     }
 
     #[test]

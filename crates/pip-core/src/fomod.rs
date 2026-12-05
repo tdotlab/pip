@@ -472,9 +472,13 @@ pub fn resolve(
                         {
                             picked.truncate(1);
                         }
+                        // Something must be picked: an ordinary option before
+                        // one the installer only calls possibly usable.
                         if picked.is_empty()
                             && matches!(g.kind, GroupType::SelectExactlyOne | GroupType::SelectAtLeastOne)
-                            && let Some(i) = (0..g.plugins.len()).find(|i| usable(*i))
+                            && let Some(i) = (0..g.plugins.len())
+                                .find(|i| types[*i] == PluginType::Optional)
+                                .or_else(|| (0..g.plugins.len()).find(|i| usable(*i)))
                         {
                             picked.push(i);
                         }
@@ -619,6 +623,20 @@ mod tests {
 
     fn none(_: &str) -> FileState {
         FileState::Missing
+    }
+
+    #[test]
+    fn forced_default_prefers_optional_over_could_be_usable() {
+        let xml = r#"<config><installSteps><installStep name="S"><optionalFileGroups>
+            <group name="Core" type="SelectExactlyOne"><plugins order="Explicit">
+              <plugin name="DLC"><description/><files/><typeDescriptor><type name="CouldBeUsable"/></typeDescriptor></plugin>
+              <plugin name="Plain"><description/><files/><typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+            </plugins></group></optionalFileGroups></installStep></installSteps></config>"#;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("ModuleConfig.xml");
+        std::fs::write(&p, xml).unwrap();
+        let r = resolve(&load(&p).unwrap(), &BTreeMap::new(), &none).unwrap();
+        assert_eq!(r.choices[0].selected, vec!["Plain"]);
     }
 
     #[test]

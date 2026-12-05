@@ -94,7 +94,8 @@ pub struct ModEntry {
     pub files: Vec<FileSel>,
     #[serde(default)]
     pub target: Target,
-    /// Folder inside the archive to treat as the Data root, if Pip guesses wrong.
+    /// Folder inside the archive to treat as the Data root, if Pip guesses wrong,
+    /// or the `.fomod` package to use when it holds several.
     #[serde(default)]
     pub subdir: Option<String>,
     /// FOMOD choices: "Group" or "Step/Group" mapped to plugin names.

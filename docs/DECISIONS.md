@@ -53,3 +53,19 @@ instead of pasted API keys.
 **FOMOD defaults are allowed but reported.** Without recipe choices Pip takes
 the installer's Required/Recommended options and labels them in the report, so a
 person or agent can see what was assumed.
+
+**C# script installers are refused, not guessed at.** Pip cannot run
+`fomod/script.cs`, and installing the whole archive usually installs every
+variant at once. The error says what to do instead; naming a folder with
+`subdir` overrides it on purpose. FOMM `.fomod` packages inside a download are
+unpacked, since they are only an archive in an archive.
+
+**An installer's view follows recipe order.** File conditions see the game, the
+profile's other enabled mods, and pack mods listed earlier, so a first apply and
+a rebuild decide the same way. Pip ticks every plugin it installs, so those
+count as active. When a group forces a pick with no recommendation, an Optional
+option beats one marked only possibly usable.
+
+**Pip does not tick DLC for the user (yet).** An installed but unticked master
+is reported as INACTIVE MASTER. Whether Pip should tick the official DLC is
+open.

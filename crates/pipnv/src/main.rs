@@ -203,7 +203,10 @@ fn print_report(r: &apply::Report) -> String {
 fn check_text(c: &pip_core::plugins::CheckReport) -> String {
     let mut s = format!("Active plugins: {}\n", c.active_count);
     for (p, m) in &c.missing_masters {
-        s += &format!("  MISSING MASTER: {p} needs {m}\n");
+        s += &format!("  MISSING MASTER: {p} needs {m}, which is not in game Data or any enabled mod\n");
+    }
+    for (p, m) in &c.inactive_masters {
+        s += &format!("  INACTIVE MASTER: {p} needs {m}, which is installed but not ticked\n");
     }
     for (p, m) in &c.misordered {
         s += &format!("  ORDER: {p} loads before its master {m}\n");

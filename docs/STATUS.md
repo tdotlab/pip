@@ -1,7 +1,8 @@
 # Status
 
-Groundwork, a live run against Nexus, and a first apply into a real (throwaway)
-MO2 2.5.2 instance that MO2 accepted. The game has not been launched from it.
+Groundwork, a live run against Nexus, a first apply into a real (throwaway)
+MO2 2.5.2 instance that MO2 accepted, and a first round with real FOMOD
+installers. The game has not been launched from any of it.
 
 ## Verified
 
@@ -32,23 +33,49 @@ MO2 2.5.2 instance that MO2 accepted. The game has not been launched from it.
   `modlist.txt`, `plugins.txt`, `loadorder.txt`, every `meta.ini` and download
   `.meta` read the same as Pip wrote them, and a third apply was a no-op.
 
+- Real installers from Nexus, 2026-12-05. Clean Vanilla Hud (XML FOMOD)
+  matched its defaults file for file (116 files), The Mod Configuration Menu
+  too (24). Interior Lighting Overhaul (an XML FOMOD inside a FOMM `.fomod`
+  package inside a wrapper folder) was unpacked and chose its Ultimate Edition
+  with DLC ticked and its Standard Edition without; installed files were
+  identical to their sources. Weapon Animation Replacers (C# script installer)
+  is refused. The test found, and led to fixes for: the script and package
+  cases being installed raw, installers not seeing unticked or earlier-installed
+  files, and unticked masters being reported as missing.
+- In the throwaway MO2 instance: a changed choice reinstalled only that mod, a
+  mod dropped from the recipe was disabled with its folder kept, a plugin with
+  unticked DLC masters was reported INACTIVE MASTER, a second apply was a no-op.
+
+## Known limits
+
+- FOMOD version requirements (game, script extender, mod manager) are assumed
+  met.
+- A FOMOD is evaluated when its mod is installed. If its fingerprint (files,
+  choices, subdir) is unchanged, adding or removing other mods does not
+  re-evaluate it; delete the mod folder to force that.
+- Installers see the game, the profile's other enabled mods and the pack's mods
+  listed earlier in the recipe, not later ones.
+- C# script installers cannot be run.
+
 ## Unverified (check before trusting)
 
-- A profile with DLC active, and an existing profile with the user's own mods
-  (covered by offline tests only).
+- A MO2-made profile with DLC ticked (only a hand-made sandbox instance so far),
+  and an existing profile with the user's own mods (offline tests only).
+- MO2's window has not been opened on the FOMOD test installs.
 - In game: nothing has been launched from an instance Pip built, and xNVSE has
   not been put into a real game folder.
 - MO2's Category column stays empty for Pip's mods (Pip writes no category).
 - MO2's newer OAuth login (development branch, not released): Pip detects it
   but cannot use it.
 - RAR archives: need the full `7z.exe`; untested.
-- Real FOMODs in the wild (conditional file installs, odd nesting) beyond the
-  synthetic ones in tests.
+- Large conditional installers (many pages, many flags): only three real XML
+  installers tried.
 
 ## Next
 
 - Install xNVSE into a real game folder and launch the game from MO2.
-- Try a real FOMOD mod and one with DLC masters.
+- Decide whether Pip should tick the official DLC plugins itself (a fresh MO2
+  profile ticks only FalloutNV.esm).
 - `pipnv fetch <recipe> [--mod NAME]`: download archives without installing, so
   an agent can inspect FOMOD options before the first apply.
 - Removing game-folder files when a game-root mod is disabled or leaves the
