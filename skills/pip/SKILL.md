@@ -81,6 +81,8 @@ Nexus ID you looked up this session and a one-line `why` they can read.
     installed DLC itself, so a MISSING DLC master means that DLC is not
     installed. INACTIVE MASTER means some other plugin is there but not ticked:
     ask the person whether to tick it in MO2's plugin list. Report anything left.
+11. **Launch from MO2.** Once the 4GB patcher has run, the plain "New Vegas"
+    entry loads xNVSE; before that, use the NVSE entry (`nvse_loader.exe`).
 
 ## Rules
 
@@ -102,6 +104,9 @@ and add it. Order problem: re-run `pipnv apply`, which re-sorts plugins by their
 masters. Crashes with a clean check: confirm the 4GB patcher ran, xNVSE is in the
 game folder, and the utilities baseline is installed; then ask for the Crash
 Logger log (in the game folder) and read it before guessing.
+
+No "Mod Configuration" button in the pause menu is normal when no installed mod
+has a settings menu for MCM.
 
 ## Single archives
 

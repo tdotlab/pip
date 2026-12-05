@@ -11,14 +11,22 @@
 name = "VNV Utilities"
 description = "Engine fixes and script extenders every New Vegas modlist starts from."
 
-# Patchers Pip cannot run for you. They change the game executable or files
-# outside MO2, so they are shown as steps instead.
+# Patchers. They change the game executable or files outside MO2, and Pip never
+# runs a downloaded program: it can put one in place, but running it is a step
+# for the person.
 
 [[mod]]
 name = "FNV 4GB Patcher"
 nexus = 62552
+files = ["4GB Patcher"]
+target = "game-root"
+category = "Patchers"
+why = "Lets the game use 4 GB of memory and load xNVSE on a normal launch. Steam and GOG only."
+
+[[mod]]
+name = "Run the 4GB patcher"
 target = "manual"
-steps = "Put the patcher in the game folder (next to FalloutNV.exe) and run it once, as the mod page describes. Install xNVSE first."
+steps = "Pip put FNVpatch.exe in the game folder. Run it once; it should say FalloutNV.exe patched, and it keeps FalloutNV_backup.exe."
 category = "Patchers"
 
 [[mod]]

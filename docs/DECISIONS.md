@@ -41,6 +41,10 @@ MO2's development branch moves to OAuth tokens. Pip does not use those:
 refreshing them would act as MO2 and could log MO2 out. With only tokens, Pip
 asks for `pipnv auth set`. Proper fix later: Pip's own Nexus SSO/OAuth login.
 
+**Pip places programs, it never runs them.** A patcher that works from the game
+folder (the 4GB patcher) is installed with `target = "game-root"` and followed
+by a manual step. Running a downloaded executable is the person's call.
+
 **Pip refuses non-New Vegas instances, even with `--force`.** A wrong
 `--instance` must not put New Vegas files, or xNVSE, into another game.
 

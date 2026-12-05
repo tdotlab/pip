@@ -1,8 +1,8 @@
 # Status
 
 Groundwork, live runs against Nexus, applies into real MO2 2.5.2 instances, a
-first round with real FOMOD installers, and a first launch: New Vegas reached its
-main menu from a Pip-built instance.
+first round with real FOMOD installers, and first launches: New Vegas started a
+new game from a Pip-built instance, passed the VNV utility checker and saved.
 
 ## Verified
 
@@ -57,6 +57,20 @@ main menu from a Pip-built instance.
 - The first of those launches stopped at "NVTF.ini not found": the example
   recipe took only the primary file of a page with two main files (also true of
   ITR). The recipe names both now and `plan` warns about main files left behind.
+- 4GB patcher, 2026-12-05, Steam copy: Pip downloaded it and put `FNVpatch.exe`
+  in the game folder; running it by hand patched `FalloutNV.exe` and kept
+  `FalloutNV_backup.exe`. With the guide's FalloutCustom.ini block pasted into
+  the profile (fullscreen off for the test), MO2's `run` on `FalloutNV.exe`
+  loaded xNVSE with all 14 plugins and the VNV ML Utilities Checker reported
+  "All utilities installed!". A new game ran through character creation in Doc
+  Mitchell's house; the autosave and a quicksave landed in the profile's own
+  `saves` folder and the saves under My Games stayed byte-identical.
+- The Mod Configuration Menu was injected into the pause menu by UI Organizer
+  and its DLL loaded. No button showed: MCM's own script hides it until a mod
+  registers a settings menu, and this list has none.
+- A normal launch of the patched `FalloutNV.exe` without MO2 loaded xNVSE (no
+  plugins, since those live in MO2) and reached the main menu with the user's
+  saves offered.
 
 ## Known limits
 
@@ -73,10 +87,10 @@ main menu from a Pip-built instance.
 ## Unverified (check before trusting)
 
 - An existing profile with the user's own mods (offline tests only).
-- In game past the main menu: no save was started or loaded, so what the mods do
-  in play (including the MCM menu) has not been seen.
-- The 4GB patcher, BSA patcher, UEESM fixes and FalloutCustom.ini steps have not
-  been carried out.
+- Play beyond Doc Mitchell's house, loading a save, stability over a long
+  session, and an MCM menu with a mod registered in it.
+- The BSA patcher and UEESM fixes steps have not been carried out. The 4GB
+  patcher has only been run on the Steam copy.
 - MO2's Category column stays empty for Pip's mods (Pip writes no category).
 - MO2's newer OAuth login (development branch, not released): Pip detects it
   but cannot use it.
@@ -86,8 +100,8 @@ main menu from a Pip-built instance.
 
 ## Next
 
-- Carry out the manual steps (4GB patcher first), pass the utility checker
-  cleanly and play past the main menu.
+- Carry out the BSA patcher and UEESM steps, add a list with real content (and
+  an MCM mod), and play past Goodsprings.
 - Decide whether a recipe should be able to set INI values in the profile
   (FalloutCustom.ini).
 - `pipnv fetch <recipe> [--mod NAME]`: download archives without installing, so
