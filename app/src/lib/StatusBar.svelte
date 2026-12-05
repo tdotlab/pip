@@ -17,8 +17,8 @@
   {#if pack.installing}
     <span class="amber">{#if pack.installing.phase === "plan"}Asking Nexus which files the list means…{:else if pack.installing.phase === "install"}Installing {pack.installing.current}{:else}Downloading, {bytes(pack.installing.done)} of {bytes(pack.installing.total)}{/if}</span>
   {/if}
-  {#if builder.account}
-    <span>Builder: {model?.displayName}, {effortLabel[builder.effort]?.toLowerCase()}{builder.working ? ", working" : ""}</span>
+  {#if builder.auth === "signedIn" && model}
+    <span>Builder: {model.name}, {effortLabel[builder.effort]?.toLowerCase()}{builder.working ? ", working" : ""}</span>
   {/if}
 </footer>
 

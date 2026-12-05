@@ -21,6 +21,11 @@ pip-core = { path = "../../crates/pip-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+ureq = { version = "3.5.2", features = ["json"] }
+sha2 = "0.11.3"
+base64 = "0.23.1"
+getrandom = "0.4.3"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 
 [profile.release]
 codegen-units = 1
@@ -28,3 +33,9 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

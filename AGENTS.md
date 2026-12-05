@@ -21,7 +21,9 @@ cargo fmt --all
 Desktop app (`app/`, see `docs/DESIGN.md`): Svelte 5 in plain JavaScript, no
 TypeScript. `npm run dev` serves it on port 1430; `npx tauri build --no-bundle`
 builds the exe. Keep the mocks in `src/lib/mock/` (used by `backend.js` and
-`codex.js` outside the app) shaped like the real pip-core and Codex app-server data.
+`agent.js` outside the app) shaped like the real pip-core data and the shell's
+`builder` events. The shell has its own workspace: run the cargo commands in
+`app/src-tauri` too.
 
 ## Rules
 

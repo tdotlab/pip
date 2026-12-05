@@ -16,9 +16,10 @@
     await loadAll();
     await initBuilder();
     if (inApp) return;
-    // Browser preview states: #signed-out shows Builder before sign-in, #new an empty chat.
+    // Browser preview states: #signed-out and #welcome show Builder around sign-in, #new an empty chat.
     const h = location.hash;
-    if (h === "#signed-out") builder.account = null;
+    if (h === "#signed-out") builder.auth = "signedOut";
+    if (h === "#welcome") builder.welcomed = false;
     if (h !== "#new" && builder.threads.length) await openThread(builder.threads[0].id);
   });
 

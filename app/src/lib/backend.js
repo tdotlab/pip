@@ -154,7 +154,7 @@ export async function folders() {
   return { downloads: null, mods: null, pack: null };
 }
 
-/** Open an https page in the default browser. */
+/** Open an https page (ChatGPT usage settings, a mod page) in the default browser. */
 export async function openUrl(url) {
   if (inApp) return invoke("open_url", { url });
   window.open(url, "_blank", "noreferrer");
@@ -162,21 +162,11 @@ export async function openUrl(url) {
 
 // --- Builder's edits ---------------------------------------------------------
 // Builder changes the list by editing the recipe. The shell keeps the recipe
-// as it was before the turn, and after it reports the difference as a
-// proposal: { threadId, adds: [{ after, mod }], removes, changes: [{ name, what }], error }.
+// as it was before the turn (builder_send takes the copy), and afterwards
+// reports the difference as a proposal:
+// { threadId, adds: [{ after, mod }], removes, changes: [{ name, what }], error }.
 
 let mockProposal = { threadId: "thr_visuals", ...proposalVisuals, error: null };
-
-/** Where Builder works and what it is told: { cwd, instructions }. */
-export async function codexContext() {
-  if (inApp) return invoke("codex_context");
-  return { cwd: "C:\\Packs", instructions: "" };
-}
-
-/** Before a Builder turn: remember the recipe as it is. */
-export async function proposalBegin(threadId) {
-  if (inApp) return invoke("proposal_begin", { threadId });
-}
 
 /** After a Builder turn: what it changed, or null. */
 export async function proposalCheck() {

@@ -1,8 +1,10 @@
 # Decisions
 
-**No custom agent.** Pip is a deterministic CLI plus a skill. Existing agents
-(Claude Code, Codex, Hermes) drive it, and a person can drive it with no AI at
-all. Judgment stays in a readable recipe; the rest is code that can be tested.
+**The core needs no agent of its own.** `pip-core` and `pipnv` are
+deterministic, with a skill for existing agents (Claude Code, Codex, Hermes),
+and a person can drive them with no AI at all. Judgment stays in a readable
+recipe; the rest is code that can be tested. The desktop app's Builder (below)
+is the one agent Pip ships, and the CLI does not depend on it.
 
 **Rust.** One static `pipnv.exe`, no runtime to install on a gamer's PC, good
 crates for the hard parts (`esplugin` from the LOOT project for plugin headers,
@@ -85,25 +87,24 @@ when the recipe names none.
 so the shell is a thin Rust layer that can call `pip-core` directly. No
 TypeScript.
 
-**Builder runs on Codex app-server.** People sign in with their ChatGPT account,
-so Builder costs them nothing extra, and app-server already streams reasoning,
-commands and file edits as typed items with approval requests. Pip names Codex
-in sign-in and Setup and otherwise presents Builder as part of the app.
+**Builder is Pip's own agent, on the person's ChatGPT plan.** It replaces Codex
+app-server, so nothing else has to be installed and Pip decides exactly what the
+model can do. Sign-in is OpenAI's official "Sign in with ChatGPT" for local
+apps, which gives Pip its own registration and usage limit. Borrowing the Codex
+CLI's client ID and private backend would also work today, but it poses as
+another product and can be cut off without notice. The cost: the official route
+is new, and Pip has not run it live yet.
+
+**Builder's permissions are its tool list.** Inside Codex's Windows sandbox,
+Builder could not read MO2 or the Nexus login, and a looser sandbox would have
+given it the whole disk. Typed Rust tools over `pip-core` run as the user but do
+only what they implement: write the open recipe, read MO2 and its downloads,
+query Nexus, read a few sites. There is no shell tool.
 
 **Builder changes a pack only through a proposal.** Builder edits the recipe
-file itself, inside Codex's workspace-write sandbox, with `approvalPolicy:
-never`. Pip snapshots the recipe before each turn and shows the difference
+file itself. Pip snapshots the recipe before each turn and shows the difference
 afterwards as a modlist diff plus marked rows; Discard writes the snapshot back.
-The mock first modelled Codex's own fileChange approvals, but those arrive per
-command and per patch, not per change to the pack. A snapshot is simpler and
-catches edits made any way (patch, script, `pipnv`). Installing stays a
-separate, explicit step, and the instructions tell Builder never to run
-`apply`, `install` or launch anything. The snapshot is held in memory only: if
-Pip closes while a proposal waits, the edit stays as if accepted.
-
-**The Rust side of Builder is a pipe.** `codex.rs` spawns app-server and
-forwards lines; the JavaScript client owns ids, the handshake and every message
-type. The protocol is still moving (the app-server schema is experimental), and
-changing a JS module is cheaper than rebuilding the shell. Rust keeps only what
-needs the disk: finding Codex and pipnv, the recipe snapshot and diff, opening
-links.
+Approving each tool call would ask about single edits, not about the change to
+the pack; a snapshot makes it one decision. Installing stays a separate,
+explicit step that Builder has no tool for. The snapshot is held in memory only:
+if Pip closes while a proposal waits, the edit stays as if accepted.

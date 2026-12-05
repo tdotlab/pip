@@ -45,13 +45,18 @@ and paths. Body 14 px, tabular numbers. No all-caps labels.
 
 ## Builder
 
-Builder runs on Codex (`codex app-server`). Codex is named where it matters
-(sign-in, Setup) and nowhere else; the panel is part of the app, not a pasted
-chat window.
+Builder is Pip's own agent on the person's ChatGPT plan. The panel is part of
+the app, not a pasted chat window.
 
-- Sign-in is ChatGPT through the browser. There is no API-key path in the app.
-- Model and reasoning effort sit in the composer, with the 5-hour limit meter.
-- Tool use is one collapsible "Worked for Xs" box per turn: commands, web
+- Sign-in is "Continue with ChatGPT" through the browser. There is no API-key
+  path in the app.
+- OpenAI's rules for plan use: a one-time notice after the first sign-in
+  ("You're using your ChatGPT plan"), "Using ChatGPT plan" with Manage usage
+  under the composer, and a "Usage limit reached" card with Manage usage as its
+  main action.
+- Model and reasoning effort sit in the composer. Account actions (usage,
+  another account, sign out) sit in the panel header.
+- Tool use is one collapsible "Worked for Xs" box per turn: tool calls, web
   searches and edits, with output on click.
 - Builder edits the pack only through a proposal ("Changes to <pack>"): a
   modlist diff the person accepts or discards. Accepting edits the recipe;

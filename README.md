@@ -69,9 +69,11 @@ staging and backups live in `<instance>/pip/`.
 
 `app/` is a Tauri 2 + Svelte 5 desktop app: an MO2-style mod list over
 `pip-core` (install, turn mods on and off, play through MO2) with Builder, an
-assistant that runs on Codex and drafts changes to the pack for you to accept or
-discard. Builder needs Codex installed (the Codex app or CLI) and a ChatGPT
-sign-in. In a browser the front end runs on mock data. Design notes are in
+assistant that drafts changes to the pack for you to accept or discard. Builder
+is Pip's own agent running on your ChatGPT plan ("Continue with ChatGPT"); there
+is nothing else to install. It can change only the open recipe, reads MO2
+without writing to it, and cannot run programs. The live sign-in has not been
+tried yet. In a browser the front end runs on mock data. Design notes are in
 `docs/DESIGN.md`; what has been checked is in `docs/STATUS.md`.
 
 ```powershell
@@ -81,7 +83,8 @@ npm run dev            # the window's front end in a browser, http://127.0.0.1:1
 npx tauri build --no-bundle   # app/src-tauri/target/release/pip-desktop.exe
 ```
 
-`#signed-out` and `#new` on the dev URL show Builder's first-run states.
+`#signed-out`, `#welcome` and `#new` on the dev URL show Builder's first-run
+states. In that preview, a message containing "limit" shows the usage-limit card.
 
 ## Layout
 

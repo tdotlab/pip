@@ -1,9 +1,9 @@
 // The window's state: the open pack, and Builder's conversation. Builder's
-// part is a reducer over app-server notifications, so it stays the same when
-// the mock in codex.js is replaced by the real process.
+// part is a reducer over the shell's `builder` notifications, so it is the
+// same whether they come from the app or from mock/agent.js.
 
 import * as backend from "./backend.js";
-import * as codex from "./codex.js";
+import * as agent from "./agent.js";
 
 export const app = $state({
   tab: "mods",
@@ -32,16 +32,14 @@ export const pack = $state({
 
 export const builder = $state({
   ready: false,
-  connected: false, // codex app-server is running and answered
-  codexVersion: null, // null when Codex is not installed
-  pipnv: true, // Builder can run Pip's command line
-  error: null, // why Codex could not start, or stopped
-  account: null,
-  signingIn: null, // the loginId while the browser sign-in is open
-  models: [],
+  auth: "signedOut", // "signedOut" | "signedIn" | "noPlan" (plan use not allowed) | "expired"
+  email: null,
+  welcomed: true, // the "You're using your ChatGPT plan" notice was dismissed
+  signingIn: null, // the sign-in URL ("" until it is known) while the browser is open
+  models: [], // [{ id, name }]
+  modelError: null, // why the model list could not be read
   model: null,
-  effort: null,
-  limits: null,
+  effort: "medium",
   threads: [],
   threadId: null,
   turns: [],
@@ -206,87 +204,79 @@ export async function openFolder(which) {
 }
 
 // --- Builder ---------------------------------------------------------------
-// Builder is a Codex conversation started in the pack's folder. It changes
-// the list by editing the recipe; after each turn the shell diffs the recipe
+// Builder is Pip's own agent, on the person's ChatGPT plan. It changes the
+// list by editing the recipe; after each turn the shell diffs the recipe
 // against its state before the turn and the change shows as a proposal.
 
-let context = null; // { cwd, instructions } for the open pack
 let pendingUserText = "";
 let deciding = false;
 
-const ms = (s) => (s == null ? null : s * 1000);
+export const USAGE_URL = "https://chatgpt.com/settings/usage";
+export const EFFORTS = ["low", "medium", "high"];
 
 export async function initBuilder() {
-  codex.on(onMessage);
-  const info = await guard(codex.connect);
-  builder.codexVersion = info?.version ?? null;
-  builder.pipnv = info?.pipnv ?? false;
-  builder.error = info?.error ?? null;
-  builder.connected = !!info?.version && !info.error;
-  if (builder.connected) {
-    await guard(async () => {
-      const [acct, models] = await Promise.all([codex.readAccount(), codex.listModels()]);
-      builder.account = acct.account;
-      builder.models = models.data;
-      pickModel();
-    });
-    refreshLimits();
-    await loadThreads();
-    await checkProposal();
-  }
+  await agent.on(onMessage);
+  await refreshAccount();
+  await loadThreads();
+  await checkProposal();
   builder.ready = true;
 }
 
-/** The saved model and effort if Codex still offers them, else its defaults. */
+/** Read the sign-in state; load the models the first time it is usable. */
+async function refreshAccount() {
+  const s = await guard(agent.status);
+  if (!s) return;
+  builder.auth = s.state;
+  builder.email = s.email;
+  builder.welcomed = s.welcomed;
+  builder.signingIn = s.signingIn ? (builder.signingIn ?? "") : null;
+  if (s.running && !builder.working) {
+    // The window was reloaded during a turn: follow it.
+    builder.threadId = s.running.threadId;
+    ensureTurn(s.running.turnId);
+  }
+  if (builder.auth === "signedIn" && !builder.models.length) await loadModels();
+}
+
+async function loadModels() {
+  try {
+    builder.models = await agent.listModels();
+    builder.modelError = null;
+  } catch (e) {
+    builder.models = [];
+    builder.modelError = String(e?.message ?? e);
+  }
+  pickModel();
+}
+
+export const retryModels = loadModels;
+
+/** The saved model and effort if they are still offered, else the first model. */
 function pickModel() {
   const saved = JSON.parse(localStorage.getItem("pip.builder") || "{}");
-  const m = builder.models.find((x) => x.id === saved.model) ?? builder.models.find((x) => x.isDefault) ?? builder.models[0];
+  const m = builder.models.find((x) => x.id === saved.model) ?? builder.models[0];
   builder.model = m?.id ?? null;
-  const efforts = (m?.supportedReasoningEfforts ?? []).map((e) => e.reasoningEffort);
-  builder.effort = efforts.includes(saved.effort) ? saved.effort : (m?.defaultReasoningEffort ?? null);
+  builder.effort = EFFORTS.includes(saved.effort) ? saved.effort : "medium";
 }
 
 export function remember() {
-  const m = builder.models.find((x) => x.id === builder.model);
-  const efforts = (m?.supportedReasoningEfforts ?? []).map((e) => e.reasoningEffort);
-  if (m && !efforts.includes(builder.effort)) builder.effort = m.defaultReasoningEffort;
   localStorage.setItem("pip.builder", JSON.stringify({ model: builder.model, effort: builder.effort }));
 }
 
-async function refreshLimits() {
-  if (!builder.account) return;
-  try {
-    builder.limits = (await codex.readRateLimits()).rateLimits;
-  } catch {
-    builder.limits = null;
-  }
-}
-
-/** The open pack's folder and Builder's instructions, then its conversations. */
+/** The open pack's conversations. */
 async function loadThreads() {
-  context = null;
   builder.threads = [];
-  if (!builder.connected || !pack.path) return;
-  try {
-    context = await backend.codexContext();
-    builder.threads = (await codex.listThreads(context.cwd)).data;
-  } catch (e) {
-    app.error = String(e?.message ?? e);
-  }
-}
-
-/** Server turns carry seconds; the window keeps milliseconds. */
-function fromServer(turn) {
-  return { ...turn, startedAt: ms(turn.startedAt), completedAt: ms(turn.completedAt) };
+  if (!pack.path) return;
+  builder.threads = (await guard(agent.listThreads)) ?? [];
 }
 
 export async function openThread(threadId) {
-  if (builder.working || !context) return;
+  if (builder.working) return;
   builder.threadId = threadId;
   builder.turns = [];
-  const r = await guard(() => codex.resumeThread(threadId, { ...context, model: builder.model }));
+  const r = await guard(() => agent.readThread(threadId));
   if (!r || builder.threadId !== threadId) return;
-  builder.turns = (r.thread.turns ?? []).map(fromServer);
+  builder.turns = r.turns ?? [];
   attachProposal();
 }
 
@@ -310,47 +300,50 @@ function attachProposal() {
     return;
   }
   const t = builder.turns.findLast((x) => x.status !== "inProgress");
-  if (t) t.approval = { itemId: t.items.findLast((i) => i.type === "fileChange")?.id ?? null, proposal: p, state: "pending" };
+  if (t) t.approval = { itemId: t.items.findLast((i) => i.type === "toolCall" && i.edits)?.id ?? null, proposal: p, state: "pending" };
 }
 
-export async function signIn() {
-  const r = await guard(codex.login);
-  if (!r?.authUrl) return;
-  builder.signingIn = r.loginId;
-  await guard(() => backend.openUrl(r.authUrl));
+/** "Continue with ChatGPT". `fresh` signs in to another account instead of the last one. */
+export async function signIn(fresh = false) {
+  builder.signingIn = "";
+  const url = await guard(() => agent.login(fresh));
+  if (url == null) builder.signingIn = null;
+  else if (builder.signingIn != null) builder.signingIn = url;
 }
 
 export async function cancelSignIn() {
-  const loginId = builder.signingIn;
   builder.signingIn = null;
-  if (loginId && codex.cancelLogin) await guard(() => codex.cancelLogin(loginId));
+  await guard(agent.cancelLogin);
 }
 
 export async function signOut() {
-  await guard(codex.logout);
-  builder.account = null;
-  builder.limits = null;
+  await guard(agent.logout);
+  builder.models = [];
+  await refreshAccount();
+}
+
+/** The first-sign-in notice was read. */
+export async function welcomeSeen() {
+  builder.welcomed = true;
+  await guard(agent.welcomed);
 }
 
 export async function send(text) {
   text = text.trim();
-  if (!text || builder.working || !builder.connected) return;
-  if (!context) await loadThreads();
-  if (!context) {
+  if (!text || builder.working || builder.auth !== "signedIn") return;
+  if (!pack.path) {
     app.error = "Open a pack first. Builder works on the open pack.";
     return;
   }
   builder.working = true;
+  pendingUserText = text;
   try {
+    const r = await agent.send({ threadId: builder.threadId, text, model: builder.model, effort: builder.effort });
     if (!builder.threadId) {
-      const r = await codex.startThread({ ...context, model: builder.model });
-      builder.threadId = r.thread.id;
-      builder.threads.unshift({ ...r.thread, preview: text.slice(0, 80) });
+      builder.threadId = r.threadId;
+      if (!builder.threads.some((t) => t.id === r.threadId)) builder.threads.unshift({ id: r.threadId, preview: text.slice(0, 80), updatedAt: Date.now() / 1000 });
     }
-    await backend.proposalBegin(builder.threadId);
-    pendingUserText = text;
-    const r = await codex.startTurn(builder.threadId, text, { model: builder.model, effort: builder.effort });
-    ensureTurn(r.turn.id);
+    ensureTurn(r.turnId);
   } catch (e) {
     app.error = String(e?.message ?? e);
     builder.working = false;
@@ -358,8 +351,7 @@ export async function send(text) {
 }
 
 export async function stop() {
-  const t = builder.activeTurn;
-  if (t && builder.threadId) await guard(() => codex.interrupt(builder.threadId, t));
+  await guard(agent.stop);
 }
 
 /** The turn a notification is about, created if it arrived before turn/started. */
@@ -373,8 +365,9 @@ function ensureTurn(turnId) {
       startedAt: Date.now(),
       completedAt: null,
       error: null,
-      items: [{ type: "userMessage", id: `local_${turnId}`, content: [{ type: "text", text: pendingUserText }] }],
+      items: pendingUserText ? [{ type: "userMessage", id: `local_${turnId}`, content: [{ type: "text", text: pendingUserText }] }] : [],
     });
+    pendingUserText = "";
     t = builder.turns[builder.turns.length - 1];
   }
   if (t.status === "inProgress") {
@@ -388,7 +381,17 @@ const itemIn = (p) => ensureTurn(p.turnId).items.find((i) => i.id === p.itemId);
 
 function onMessage(msg) {
   const p = msg.params ?? {};
-  // Notifications about another conversation (or none) are not shown.
+  if (msg.method === "account/login/completed") {
+    builder.signingIn = null;
+    if (p.outcome === "noPlan") app.error = "You signed in, but Pip was not allowed to use your ChatGPT plan. Sign in again and allow it.";
+    else if (!p.success && p.error) app.error = `Sign-in failed: ${p.error}`;
+    return;
+  }
+  if (msg.method === "account/updated") {
+    refreshAccount();
+    return;
+  }
+  // Notifications about another conversation are not shown.
   if (p.threadId && p.threadId !== builder.threadId) return;
   switch (msg.method) {
     case "turn/started":
@@ -398,8 +401,8 @@ function onMessage(msg) {
       const t = ensureTurn(p.turnId);
       const item = structuredClone(p.item);
       if (item.type === "userMessage") {
-        // The server's copy of what we sent replaces the one shown right away.
-        const i = t.items.findIndex((x) => x.id === `local_${t.id}`);
+        // The shell's copy of what we sent replaces the one shown right away.
+        const i = t.items.findIndex((x) => x.type === "userMessage");
         if (i >= 0) {
           t.items[i] = item;
           break;
@@ -427,16 +430,11 @@ function onMessage(msg) {
       it.summary[i] += p.delta;
       break;
     }
-    case "item/commandExecution/outputDelta": {
-      const it = itemIn(p);
-      if (it) it.aggregatedOutput = (it.aggregatedOutput || "") + p.delta;
-      break;
-    }
     case "item/completed": {
       const t = ensureTurn(p.turnId);
       const i = t.items.findIndex((x) => x.id === p.item.id);
       if (i >= 0) t.items[i] = { ...t.items[i], ...p.item };
-      else if (p.item.type !== "userMessage" || !t.items.some((x) => x.type === "userMessage")) t.items.push(structuredClone(p.item));
+      else t.items.push(structuredClone(p.item));
       break;
     }
     case "error":
@@ -446,39 +444,13 @@ function onMessage(msg) {
       const t = ensureTurn(p.turn.id);
       t.status = p.turn.status;
       t.completedAt = Date.now();
-      if (p.turn.error) t.error = p.turn.error;
+      // Keep the error's extra fields (manageUsage) from the error notification.
+      if (p.turn.error && !t.error) t.error = p.turn.error;
       builder.working = false;
       builder.activeTurn = null;
       const th = builder.threads.find((x) => x.id === builder.threadId);
       if (th) th.updatedAt = Date.now() / 1000;
       checkProposal();
-      refreshLimits();
-      break;
-    }
-    case "account/login/completed":
-      builder.signingIn = null;
-      if (!p.success && p.error) app.error = `Sign-in failed: ${p.error}`;
-      break;
-    case "account/updated":
-      guard(async () => {
-        builder.account = (await codex.readAccount()).account;
-        if (builder.account && !builder.models.length) {
-          builder.models = (await codex.listModels()).data;
-          pickModel();
-        }
-        refreshLimits();
-      });
-      break;
-    case "account/rateLimits/updated":
-      builder.limits = p.rateLimits;
-      break;
-    case "pip/codexExited": {
-      const t = builder.turns.find((x) => x.id === builder.activeTurn);
-      if (t) t.status = "interrupted";
-      builder.working = false;
-      builder.activeTurn = null;
-      builder.connected = false;
-      builder.error = "Codex stopped. Restart Pip to use Builder again.";
       break;
     }
   }
@@ -496,12 +468,9 @@ export async function decide(turn, accept) {
   for (const t of builder.turns) {
     if (t.approval?.state !== "pending") continue;
     t.approval.state = accept ? "accepted" : "declined";
-    const fc = t.items.find((i) => i.id === t.approval.itemId);
-    if (fc) fc.status = accept ? "completed" : "declined";
   }
 }
 
 export function findPendingTurn() {
   return builder.turns.findLast((t) => t.approval?.state === "pending");
 }
-

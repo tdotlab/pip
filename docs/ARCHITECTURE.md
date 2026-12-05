@@ -23,23 +23,47 @@ the real data; inside the app it talks to two real back ends.
   `install-progress` events), play through MO2. They call `pip-core` directly;
   read-only views come from `pip_core::view`. The app's own settings (current
   recipe, instance) are in `%APPDATA%\pip\desktop.json`.
-- `src/lib/codex.js` is the Codex app-server client. `app/src-tauri/src/codex.rs`
-  only spawns `codex app-server` (with pipnv's folder first on PATH) and pipes
-  lines: one `codex` event per stdout line, `codex_send` for stdin. The JS side
-  owns the protocol: request ids, the `initialize` handshake, and answers to
-  server requests (approvals are declined, everything else gets "method not
-  found").
-
-Builder's threads run with the recipe's folder as cwd, the Builder role plus
-the skill as developer instructions, `approvalPolicy: never` and a
-`workspace-write` sandbox with network. Proposals do not use Codex approvals:
-before each turn `proposal_begin` snapshots the recipe text in memory, and after
-`turn/completed` `proposal_check` diffs the file against it
-(`recipe::diff`: adds with their position, removes, changes in plain words).
-Accept drops the snapshot; Discard writes it back. While a proposal waits, the
-mod list, manual steps and Install are locked.
+- `src/lib/agent.js` calls the `builder_*` and `proposal_*` commands and listens
+  for the shell's `builder` events.
 
 App state lives in `src/lib/state.svelte.js`.
+
+## Builder
+
+Pip's own agent, in `app/src-tauri/src/builder/`:
+
+| File | Job |
+|---|---|
+| `auth` | "Sign in with ChatGPT" for local apps: dynamic client registration, PKCE with a loopback redirect, ID token check against OpenAI's JWKS, refresh, revocation. Accounts and tokens are in `%APPDATA%\pip\builder`, DPAPI-encrypted. |
+| `responses` | The streaming Responses call on the person's plan, the model list, and error classes. Drops an optional request feature when the server says it is unsupported. |
+| `agent` | The turn loop (at most 40 model requests), the events the window follows, and saved conversations, one JSON file each, listed per recipe. |
+| `tools` | Everything Builder can do. |
+| `mod` | Tauri commands, retries and Stop, proposals. |
+| `instructions.md` | Builder's role; the example recipe is inserted at run time. |
+
+`auth` and `responses` are the only OpenAI-specific parts.
+
+Permissions are the tool list. There is no shell and no general file access:
+
+- the open recipe is the only user file it can write, and only if the result
+  still parses and validates;
+- MO2 is read-only: the setup check, the downloads list, and the installer of an
+  archive in the downloads folder (unpacked to a temporary folder);
+- Nexus search and mod info use the person's Nexus login, inside the app's
+  process, so no key is ever in the conversation;
+- `fetch_page` reads https pages on Nexus Mods, the Viva New Vegas guide and
+  GitHub only, and does not follow redirects. The model's hosted web search, if
+  the server offers it, runs at OpenAI and is not bound by that list.
+
+Conversations are sent whole each time (`store: false`). Events are
+`{method, params}`: `turn/started`, `item/started`, deltas, `item/completed`,
+`error`, `turn/completed`, and two `account/*` events.
+
+Before each turn the shell snapshots the recipe text in memory, and after
+`turn/completed` `proposal_check` diffs the file against it (`recipe::diff`:
+adds with their position, removes, changes in plain words). Accept drops the
+snapshot; Discard writes it back. While a proposal waits, the mod list, manual
+steps and Install are locked.
 
 ## pip-core modules
 

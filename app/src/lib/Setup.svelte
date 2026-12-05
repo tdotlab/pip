@@ -1,5 +1,6 @@
 <script>
-  import { app, builder, signIn, signOut, chooseInstance, refreshNexus, openFolder } from "./state.svelte.js";
+  import { app, builder, signIn, cancelSignIn, signOut, chooseInstance, refreshNexus, openFolder, USAGE_URL } from "./state.svelte.js";
+  import { openUrl } from "./backend.js";
   import { effortLabel } from "./format.js";
   import Menu from "./Menu.svelte";
 
@@ -74,27 +75,30 @@
     <section>
       <h2>Builder</h2>
       <dl>
-        <dt>Codex account</dt>
+        <dt>ChatGPT account</dt>
         <dd>
-          {#if builder.account}
-            <span class="ok">Signed in</span> <span class="weak">ChatGPT {builder.account.planType}, {builder.account.email}</span>
+          {#if builder.auth === "signedIn"}
+            <span class="ok">Signed in</span> {#if builder.email}<span class="weak">as {builder.email}</span>{/if}
+            <button class="btn small quiet" onclick={() => openUrl(USAGE_URL)}>Manage usage</button>
             <button class="btn small quiet" onclick={signOut}>Sign out</button>
+          {:else if builder.signingIn != null}
+            <span class="weak">Finish signing in in your browser.</span>
+            <button class="btn small quiet" onclick={cancelSignIn}>Cancel</button>
           {:else}
-            <span class="weak">Not signed in</span> <button class="btn small" onclick={signIn}>Sign in with ChatGPT</button>
+            {#if builder.auth === "expired"}<span class="todo">Sign-in expired</span>
+            {:else if builder.auth === "noPlan"}<span class="todo">Not allowed to use your plan</span>
+            {:else}<span class="weak">Not signed in</span>
+            {/if}
+            <button class="btn small" onclick={() => signIn(false)}>Continue with ChatGPT</button>
+            {#if builder.auth === "noPlan"}<button class="btn small quiet" onclick={signOut}>Sign out</button>{/if}
           {/if}
         </dd>
-        <dt>Default model</dt>
-        <dd>{model?.displayName ?? builder.model}, {effortLabel[builder.effort]} reasoning</dd>
-        <dt>What it may do</dt>
-        <dd>Search Nexus, read mod pages and the guide, run Pip's checks, and edit this pack's recipe. Each edit waits for you to accept or discard it. It is told never to install anything or start the game; Install stays your button.</dd>
-        <dt>Codex</dt>
-        <dd>
-          {#if builder.codexVersion}<span class="weak">{builder.codexVersion}</span>
-          {:else}<span class="todo">Not found.</span> <span class="weak">Install the Codex app or the Codex command line, then restart Pip.</span>
-          {/if}
-          {#if builder.error}<span class="todo">{builder.error}</span>{/if}
-          {#if builder.codexVersion && !builder.pipnv}<span class="todo">pipnv isn't next to Pip or on PATH, so Builder can't run Pip's commands.</span>{/if}
-        </dd>
+        {#if builder.auth === "signedIn" && builder.model}
+          <dt>Model</dt>
+          <dd>{model?.name ?? builder.model}, {effortLabel[builder.effort]?.toLowerCase()} reasoning</dd>
+        {/if}
+        <dt>What it can reach</dt>
+        <dd class="note">The open pack's recipe, which is the only file it can change, and your Mod Organizer setup and downloads, which it can only read. It searches Nexus and reads mod pages and the guide. It has no way to run programs, install anything or start the game. Each edit waits for you to accept or discard it.</dd>
       </dl>
     </section>
   {/if}

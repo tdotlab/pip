@@ -29,15 +29,7 @@ export function ago(ms) {
   return d === 1 ? "yesterday" : `${d} days ago`;
 }
 
-export function until(epochSeconds) {
-  const m = Math.max(1, Math.round((epochSeconds * 1000 - Date.now()) / 60000));
-  if (m < 60) return `${m} min`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
-  return `${Math.round(h / 24)} days`;
-}
-
-export const effortLabel = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", minimal: "Minimal" };
+export const effortLabel = { low: "Low", medium: "Medium", high: "High" };
 
 export function plural(n, one, many = `${one}s`) {
   return `${n} ${n === 1 ? one : many}`;

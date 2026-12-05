@@ -1,7 +1,8 @@
 <script>
   import { tick } from "svelte";
-  import { app, builder, openThread, newThread, send, stop, signIn, cancelSignIn, remember } from "./state.svelte.js";
-  import { effortLabel, until } from "./format.js";
+  import { app, builder, openThread, newThread, send, stop, signIn, cancelSignIn, signOut, welcomeSeen, remember, retryModels, EFFORTS, USAGE_URL } from "./state.svelte.js";
+  import { openUrl } from "./backend.js";
+  import { effortLabel } from "./format.js";
   import Menu from "./Menu.svelte";
   import Turn from "./Turn.svelte";
 
@@ -12,7 +13,7 @@
 
   const model = $derived(builder.models.find((m) => m.id === builder.model));
   const thread = $derived(builder.threads.find((t) => t.id === builder.threadId));
-  const limit = $derived(builder.limits?.primary);
+  const ready = $derived(builder.auth === "signedIn");
 
   const threadItems = $derived([
     { label: "New chat", onselect: newThread },
@@ -21,10 +22,17 @@
     ...builder.threads.map((t) => ({ label: t.preview || "Untitled chat", checked: t.id === builder.threadId, onselect: () => openThread(t.id) })),
   ]);
 
+  const accountItems = $derived([
+    { heading: builder.email ?? "ChatGPT" },
+    { label: "Manage usage", hint: "Your ChatGPT plan's usage settings", onselect: manageUsage },
+    { label: "Use a different account", onselect: () => signIn(true) },
+    { separator: true },
+    { label: "Sign out", onselect: signOut },
+  ]);
+
   const modelItems = $derived(
     builder.models.map((m) => ({
-      label: m.displayName,
-      hint: m.description,
+      label: m.name,
       checked: m.id === builder.model,
       onselect: () => {
         builder.model = m.id;
@@ -33,13 +41,14 @@
     })),
   );
 
+  const effortHints = { low: "Quick answers, light checking", medium: "Balanced", high: "Reads more pages before it answers" };
   const effortItems = $derived(
-    (model?.supportedReasoningEfforts ?? []).map((e) => ({
-      label: effortLabel[e.reasoningEffort] ?? e.reasoningEffort,
-      hint: e.description,
-      checked: e.reasoningEffort === builder.effort,
+    EFFORTS.map((e) => ({
+      label: effortLabel[e],
+      hint: effortHints[e],
+      checked: e === builder.effort,
       onselect: () => {
-        builder.effort = e.reasoningEffort;
+        builder.effort = e;
         remember();
       },
     })),
@@ -50,6 +59,8 @@
     "Add weather and texture mods that run well on a GTX 1060",
     "Explain what each patcher step does and whether I need it",
   ];
+
+  const manageUsage = () => openUrl(USAGE_URL);
 
   // Follow new output while the reader is at the bottom.
   $effect(() => {
@@ -62,7 +73,7 @@
   }
 
   function submit(text = draft) {
-    if (!text.trim() || builder.working) return;
+    if (!text.trim() || builder.working || !builder.model) return;
     send(text);
     draft = "";
     stick = true;
@@ -86,39 +97,46 @@
 <div class="panel">
   <header class="bar">
     <h2>Builder</h2>
-    {#if builder.account}
+    {#if ready}
       <Menu items={threadItems} class="btn quiet small thread" width={300}>
         {#snippet button()}<span class="tname">{thread?.preview || "New chat"}</span>{/snippet}
+      </Menu>
+    {/if}
+    <span class="grow"></span>
+    {#if ready || builder.auth === "noPlan"}
+      <Menu items={accountItems} align="right" class="btn quiet small acct" width={250} title="ChatGPT account">
+        {#snippet button()}Account{/snippet}
       </Menu>
     {/if}
     <button class="btn quiet small hide" onclick={() => (app.builderOpen = false)} title="Hide Builder">Hide</button>
   </header>
 
   {#if !builder.ready}
-    <div class="center weak">Starting Codex…</div>
-  {:else if !builder.connected}
+    <div class="center weak">Loading…</div>
+  {:else if !ready}
     <div class="signin">
-      <p class="lead">Builder runs on Codex, and Pip couldn't start it.</p>
-      {#if !builder.codexVersion}
-        <p>Install the Codex app or the Codex command line, then restart Pip.</p>
+      {#if builder.auth === "expired"}
+        <p class="lead">Your ChatGPT sign-in has expired.</p>
+        <p>Sign in again to keep using Builder. Your conversations are still here.</p>
+      {:else if builder.auth === "noPlan"}
+        <p class="lead">Pip isn't allowed to use your ChatGPT plan.</p>
+        <p>You're signed in{builder.email ? ` as ${builder.email}` : ""}, but plan use wasn't allowed. Sign in again and allow it to use Builder.</p>
       {:else}
-        <p class="weak">{builder.error}</p>
+        <p class="lead">Builder searches Nexus, reads mod pages and the Viva New Vegas guide, and drafts changes to your list.</p>
+        <p>You decide what goes in. Nothing is downloaded or installed until you press Install.</p>
+        <p>It runs on your ChatGPT plan.</p>
       {/if}
-      <p class="weak fine">You can build and install lists without Builder.</p>
-    </div>
-  {:else if !builder.account}
-    <div class="signin">
-      <p class="lead">Builder searches Nexus, reads mod pages and the Viva New Vegas guide, and drafts changes to your list.</p>
-      <p>You decide what goes in. Nothing is downloaded or installed until you press Install.</p>
-      <p>It runs on Codex, using your ChatGPT plan.</p>
-      {#if builder.signingIn}
+      {#if builder.signingIn != null}
         <div class="waiting">
           <span class="pulse"></span>
           <span>Finish signing in in your browser.</span>
           <button class="btn small quiet" onclick={cancelSignIn}>Cancel</button>
         </div>
+        {#if builder.signingIn}
+          <button class="linkish fine" onclick={() => openUrl(builder.signingIn)}>Open the sign-in page again</button>
+        {/if}
       {:else}
-        <button class="btn primary big" onclick={signIn}>Sign in with ChatGPT</button>
+        <button class="btn primary big" onclick={() => signIn(false)}>Continue with ChatGPT</button>
       {/if}
       <p class="weak fine">Pip opens your browser for this and never sees your password. You can build and install lists without Builder.</p>
     </div>
@@ -149,37 +167,54 @@
         aria-label="Message to Builder"
       ></textarea>
       <div class="row">
-        <Menu items={modelItems} up class="btn quiet small pick" width={260} title="Model">
-          {#snippet button()}{model?.displayName ?? builder.model}{/snippet}
-        </Menu>
-        <Menu items={effortItems} up class="btn quiet small pick" width={260} title="How long Builder thinks before answering">
-          {#snippet button()}{effortLabel[builder.effort] ?? builder.effort}{/snippet}
-        </Menu>
-        <span class="grow"></span>
-        {#if limit}
-          <span class="limit" title="Resets in {until(limit.resetsAt)}. Weekly: {builder.limits.secondary?.usedPercent ?? 0}% used.">
-            <span class="meter"><span style:width="{limit.usedPercent}%"></span></span>
-            {limit.usedPercent}% of 5-hour limit
-          </span>
+        {#if builder.models.length}
+          <Menu items={modelItems} up class="btn quiet small pick" width={220} title="Model">
+            {#snippet button()}{model?.name ?? builder.model}{/snippet}
+          </Menu>
+          <Menu items={effortItems} up class="btn quiet small pick" width={260} title="How long Builder thinks before answering">
+            {#snippet button()}{effortLabel[builder.effort] ?? builder.effort}{/snippet}
+          </Menu>
+        {:else}
+          <span class="nomodels" title={builder.modelError ?? ""}>No models</span>
+          <button type="button" class="btn quiet small" onclick={retryModels}>Retry</button>
         {/if}
+        <span class="grow"></span>
         {#if builder.working}
           <button type="button" class="btn small send" onclick={stop}>Stop</button>
         {:else}
-          <button type="submit" class="btn small primary send" disabled={!draft.trim()}>Send</button>
+          <button type="submit" class="btn small primary send" disabled={!draft.trim() || !builder.model}>Send</button>
         {/if}
       </div>
     </form>
+    <div class="plan">
+      <span>Using ChatGPT plan</span>
+      <button class="linkish" onclick={manageUsage}>Manage usage</button>
+    </div>
+  {/if}
+
+  {#if ready && !builder.welcomed}
+    <div class="scrim">
+      <div class="notice" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+        <h3 id="welcome-title">You're using your ChatGPT plan</h3>
+        <p>Builder's requests use the usage included in your ChatGPT plan. You can review it and set limits for Pip in ChatGPT settings.</p>
+        <div class="acts">
+          <button class="btn quiet" onclick={manageUsage}>Manage usage</button>
+          <button class="btn primary" onclick={welcomeSeen}>Got it</button>
+        </div>
+      </div>
+    </div>
   {/if}
 </div>
 
 <style>
-  .panel { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+  .panel { position: relative; height: 100%; display: flex; flex-direction: column; min-height: 0; }
   .bar { display: flex; align-items: center; gap: 6px; height: 39px; padding: 0 8px 0 14px; border-bottom: 1px solid var(--line); flex: none; }
   h2 { margin: 0 6px 0 0; font: 600 16px var(--cond); color: var(--strong); }
   .bar :global(.thread) { max-width: 230px; color: var(--weak); }
   .bar :global(.thread:hover) { color: var(--strong); }
   .tname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .hide { margin-left: auto; color: var(--weak); }
+  .hide, .bar :global(.acct) { color: var(--weak); }
+  .bar :global(.acct:hover) { color: var(--strong); }
 
   .center { margin: auto; }
   .signin { padding: 28px 22px; display: flex; flex-direction: column; align-items: flex-start; gap: 0; max-width: 46ch; }
@@ -210,9 +245,17 @@
   .row { display: flex; align-items: center; gap: 2px; padding: 4px 6px 6px; }
   .row :global(.pick) { color: var(--text); font-weight: 500; padding: 0 7px; }
   .grow { flex: 1; }
-  .limit { margin-right: 8px; display: flex; align-items: center; gap: 6px; color: var(--weak); font-size: 12px; white-space: nowrap; }
-  .meter { width: 34px; height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; }
-  .meter span { display: block; height: 100%; background: var(--weak); }
   .send { min-width: 58px; justify-content: center; }
-  @media (max-width: 1250px) { .limit { font-size: 0; gap: 0; } }
+  .nomodels { color: var(--weak); font-size: 12.5px; padding: 0 6px; }
+
+  .plan { flex: none; display: flex; align-items: baseline; gap: 8px; margin: -4px 12px 9px; font-size: 12px; color: var(--weak); }
+  .linkish { border: 0; background: none; padding: 0; color: var(--text); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 2px; cursor: pointer; font: inherit; }
+  .linkish:hover { color: var(--strong); text-decoration-color: currentColor; }
+  .signin .linkish { margin-top: 10px; }
+
+  .scrim { position: absolute; inset: 0; display: grid; place-items: center; padding: 18px; background: rgba(0, 0, 0, .45); }
+  .notice { max-width: 340px; padding: 18px 18px 14px; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }
+  .notice h3 { margin: 0 0 8px; font: 600 17px var(--cond); color: var(--strong); }
+  .notice p { margin: 0 0 14px; line-height: 1.5; }
+  .acts { display: flex; justify-content: flex-end; gap: 6px; }
 </style>

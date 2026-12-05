@@ -1,5 +1,7 @@
 <script>
   import { render } from "./markdown.js";
+  import { openUrl } from "./backend.js";
+  import { USAGE_URL } from "./state.svelte.js";
   import Work from "./Work.svelte";
   import Proposal from "./Proposal.svelte";
 
@@ -27,10 +29,16 @@
     <Proposal {turn} />
   {/if}
 
-  {#if turn.error?.message}
+  {#if turn.error?.manageUsage}
+    <div class="limit" role="alert">
+      <h3>Usage limit reached</h3>
+      <p>{turn.error.message}</p>
+      <button class="btn small primary" onclick={() => openUrl(USAGE_URL)}>Manage usage</button>
+    </div>
+  {:else if turn.error?.message}
     <p class="stopped">{turn.error.message}</p>
   {:else if turn.status === "failed"}
-    <p class="stopped">Codex couldn't finish this turn.</p>
+    <p class="stopped">Builder couldn't finish this turn.</p>
   {/if}
 
   {#if turn.status === "interrupted"}
@@ -55,4 +63,7 @@
   .cursor { display: inline-block; width: 7px; height: 14px; margin-left: 2px; vertical-align: -2px; background: var(--amber); animation: blink 1s steps(1) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
   .stopped { color: var(--weak); font-size: 13px; margin: 0; }
+  .limit { padding: 10px 12px 12px; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; }
+  .limit h3 { margin: 0 0 4px; font: 600 15px var(--cond); color: var(--strong); }
+  .limit p { margin: 0 0 10px; font-size: 13px; line-height: 1.45; }
 </style>

@@ -14,49 +14,36 @@
     return () => clearInterval(t);
   });
 
-  const commands = $derived(items.filter((i) => i.type === "commandExecution"));
+  // What a tool is doing while it runs; the back end sends the finished label.
+  const RUNNING = {
+    read_recipe: "Reading the recipe",
+    edit_recipe: "Editing the recipe",
+    write_recipe: "Rewriting the recipe",
+    search_nexus: "Searching Nexus",
+    mod_info: "Looking up a mod",
+    check_setup: "Checking the MO2 setup",
+    list_downloads: "Listing MO2's downloads",
+    installer_options: "Reading an installer",
+    fetch_page: "Reading a page",
+  };
+  const label = (c) => c.label || RUNNING[c.tool] || `Running ${c.tool}`;
+
+  const calls = $derived(items.filter((i) => i.type === "toolCall"));
   const searches = $derived(items.filter((i) => i.type === "webSearch"));
-  const edits = $derived(items.filter((i) => i.type === "fileChange"));
-  const tools = $derived(items.filter((i) => i.type === "mcpToolCall"));
-  const failed = $derived(commands.filter((c) => c.status === "failed").length);
+  const edits = $derived(calls.filter((c) => c.edits).length);
+  const failed = $derived(calls.filter((c) => c.status === "failed").length);
 
   const counts = $derived(
     [
-      commands.length && plural(commands.length, "command"),
+      calls.length - edits && plural(calls.length - edits, "tool call"),
       searches.length && plural(searches.length, "web search", "web searches"),
-      tools.length && plural(tools.length, "tool call"),
-      edits.length && plural(edits.length, "edit"),
+      edits && plural(edits, "edit"),
     ]
       .filter(Boolean)
       .join(", "),
   );
 
-  const current = $derived.by(() => {
-    const last = items[items.length - 1];
-    if (!last) return "Thinking";
-    if (last.type === "commandExecution" && last.status === "inProgress") return null;
-    if (last.type === "reasoning") return "Thinking";
-    return "Thinking";
-  });
-  const running = $derived(items.findLast((i) => i.type === "commandExecution" && i.status === "inProgress"));
-
-  // Codex wraps each command in a shell call, e.g. "C:\...\pwsh.exe" -Command '...'. Show only the inner command.
-  const wrapper = /^(?:"[^"]*?(?:pwsh|powershell|bash|cmd)(?:\.exe)?"|\S*?(?:pwsh|powershell|bash|cmd)(?:\.exe)?)\s+(?:-NoProfile\s+)?(?:-Command|-lc|-c|\/c)\s+/i;
-
-  function name(cmd) {
-    const inner = cmd.replace(wrapper, "");
-    if (inner === cmd) return cmd;
-    const m = inner.match(/^'([\s\S]*)'$/);
-    if (m) return m[1].replaceAll("''", "'");
-    return inner.replace(/^"([\s\S]*)"$/, "$1");
-  }
-
-  function editLabel(e) {
-    const path = e.changes?.[0]?.path ?? "a file";
-    if (e.status === "declined") return `Edit to ${path} discarded`;
-    if (e.status === "completed") return `Edited ${path}`;
-    return `Wants to edit ${path}`;
-  }
+  const running = $derived(items.findLast((i) => i.type === "toolCall" && i.status === "inProgress"));
 </script>
 
 <div class="work" class:live>
@@ -64,11 +51,7 @@
     <svg class="tw" class:closed={!open} width="9" height="9" viewBox="0 0 9 9"><path d="M1 2.5l3.5 3.5L8 2.5" fill="none" stroke="currentColor" stroke-width="1.5" /></svg>
     {#if live}
       <span class="dot"></span>
-      {#if running}
-        <span class="now">Running <code>{name(running.command)}</code></span>
-      {:else}
-        <span class="now">{current}</span>
-      {/if}
+      <span class="now">{running ? label(running) : "Thinking"}</span>
       <span class="time">{duration(now - startedAt)}</span>
     {:else}
       <span class="done">Worked for {duration((completedAt ?? Date.now()) - startedAt)}</span>
@@ -85,19 +68,14 @@
             <p class="thought">{it.summary?.join(" ") || "Thinking"}</p>
           {:else if it.type === "webSearch"}
             <div class="line"><span class="kind">Searched the web</span><span class="q">{it.query}</span></div>
-          {:else if it.type === "commandExecution"}
-            <button class="line cmd" onclick={() => (outputs[it.id] = !outputs[it.id])} aria-expanded={!!outputs[it.id]}>
-              <span class="state {it.status}" title={it.status === "failed" ? `Exit code ${it.exitCode}` : it.status === "completed" ? "Finished" : "Running"}></span>
-              <code class="c">{name(it.command)}</code>
-              {#if it.durationMs != null}<span class="ms">{duration(it.durationMs)}</span>{/if}
+          {:else if it.type === "toolCall"}
+            <button class="line cmd" onclick={() => (outputs[it.id] = !outputs[it.id])} aria-expanded={!!outputs[it.id]} disabled={!it.output}>
+              <span class="state {it.status}" title={it.status === "failed" ? "Failed" : it.status === "completed" ? "Finished" : "Running"}></span>
+              <span class="c" class:edit={it.edits}>{label(it)}</span>
             </button>
-            {#if outputs[it.id]}
-              <pre class="out">{it.aggregatedOutput || "(no output)"}</pre>
+            {#if outputs[it.id] && it.output}
+              <pre class="out">{it.output}</pre>
             {/if}
-          {:else if it.type === "fileChange"}
-            <div class="line"><span class="kind">{editLabel(it)}</span></div>
-          {:else if it.type === "mcpToolCall"}
-            <div class="line"><span class="kind">Used {it.tool}</span><span class="q">{it.server}</span></div>
           {/if}
         </li>
       {/each}
@@ -118,7 +96,6 @@
   .counts { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bad { color: var(--error); }
   .now { color: var(--strong); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .now code { color: var(--strong); }
   .time { margin-left: auto; }
   .dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--amber); animation: pulse 1.1s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .25; } }
@@ -130,15 +107,16 @@
   .kind { color: var(--text); flex: none; }
   .q { color: var(--weak); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cmd { border: 0; background: none; padding: 0; text-align: left; cursor: pointer; color: inherit; align-items: center; }
-  .c { color: var(--strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-  .cmd:hover .c { color: var(--amber); }
-  .ms { margin-left: auto; color: var(--weak); flex: none; }
+  .c { color: var(--strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .c.edit { color: var(--amber); }
+  .cmd:disabled { cursor: default; }
+  .cmd:hover:not(:disabled) .c { color: var(--amber); }
   .state { width: 7px; height: 7px; border-radius: 2px; flex: none; background: var(--ok); }
   .state.failed { background: var(--error); }
   .state.inProgress { background: var(--amber); animation: pulse 1.1s ease-in-out infinite; }
   .out {
     margin: 6px 0 4px 15px; padding: 8px 10px; max-height: 220px; overflow: auto;
     background: var(--well); border: 1px solid var(--line-soft); border-radius: 4px;
-    font: 11.5px/1.5 var(--mono); color: var(--text); white-space: pre;
+    font: 11.5px/1.5 var(--mono); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere;
   }
 </style>

@@ -4,7 +4,8 @@ Groundwork, live runs against Nexus, applies into real MO2 2.5.2 instances, a
 first round with real FOMOD installers, and launches: New Vegas started a new
 game from a Pip-built instance, passed the VNV utility checker and saved, and a
 larger list with the guide's bug fixes and an MCM mod played into Goodsprings.
-The desktop app is wired to both pip-core and Codex.
+The desktop app is wired to pip-core, and Builder runs on Pip's own agent; its
+live ChatGPT sign-in is untested.
 
 ## Verified
 
@@ -132,11 +133,12 @@ The desktop app is wired to both pip-core and Codex.
 
 ## Desktop app
 
-Wired to `pip-core` and to Codex app-server. The browser build still runs on
-the mocks in `app/src/lib/mock/`.
+Wired to `pip-core`; Builder is Pip's own agent (`app/src-tauri/src/builder/`).
+The browser build runs on the mocks in `app/src/lib/mock/`.
 
 Verified, 2026-12-05, in the debug exe against the PipTest instance with the
-content list, driven over the WebView2 debug port:
+content list, driven over the WebView2 debug port (before Builder was
+rewritten; the pack side has not changed since):
 
 - The pack, plugins, downloads and setup tabs show the real instance. The
   Plugins tab flagged Interior Lighting Overhaul's Core.esm loading above its
@@ -145,29 +147,42 @@ content list, driven over the WebView2 debug port:
   Apply re-planned the stale lock against Nexus (about 30 s), disabled the mod
   in MO2 and the check passed. Turning it back on and applying again left the
   recipe byte-identical and the lock different only in its timestamp.
-- Builder: codex-cli 0.167 started from the Codex app's install, ChatGPT login
-  read, real models, effort levels and rate limits shown, earlier threads
-  listed and resumed. A read-only turn streamed reasoning, commands and the
-  reply. An edit turn changed one mod's `why`; the proposal showed "1 mod
-  changed", the mod list, manual steps and Install locked, and Discard put the
-  recipe back byte-identical.
 
-Found: Builder cannot use `pipnv` for anything that needs the user's data. In
-Codex's Windows sandbox (elevated mode) `pipnv check` finds no MO2 instance,
-even with `--instance` pointing at it, and `pipnv auth status` finds no Nexus
-login: the sandbox account cannot read the user's AppData or Credential
-Manager. So Builder cannot search Nexus or read the instance today, which is
-most of its job. Options are in Next.
+Verified for the new Builder, 2026-12-05:
+
+- Offline tests (`cargo test` in `app/src-tauri`, 21): sign-in, refresh, expiry
+  and revocation against a local fake issuer (which signs with a symmetric test
+  key, not RS256), stream and error parsing, the tool loop including Stop and the
+  usage limit, the recipe-only writes and the site list. Clippy clean.
+- Browser preview on the mock: signed out, sign-in, the first-sign-in notice, a
+  turn with tool calls and a proposal, the usage-limit card, Setup.
+- Release build: starts signed out with no errors, `builder_models` refuses
+  without a sign-in, `open_url` refuses a non-https address.
 
 Not checked:
 
 - Play (MO2 `-i <instance> run`) from the app.
-- Sign-in and sign-out from the app (the account was already signed in).
 - Accepting a proposal that adds or removes mods (only a changed `why` was
-  tried), and a proposal left waiting when the app closes (the snapshot is in
-  memory, so the edit stays).
-- What Codex's Windows sandbox actually blocks beyond the two reads above.
-- The release build (`npx tauri build`) since the wiring.
+  tried, with the old Builder), and a proposal left waiting when the app closes
+  (the snapshot is in memory, so the edit stays).
+
+### Builder, unverified against OpenAI
+
+Built from OpenAI's "Sign in with ChatGPT" documentation. None of it has run
+against the real service:
+
+- The first sign-in: dynamic client registration, the loopback callback, ID
+  token checks, refresh and revocation.
+- Whether the Responses route accepts a new local app at once. A 503 until
+  OpenAI enables it is possible.
+- The tool namespace, reasoning summaries, replaying encrypted reasoning, and
+  hosted web search. The request drops a feature the server names as
+  unsupported.
+- The error codes for the usage limit and eligibility.
+- Whether Nexus pages answer `fetch_page` or block it as a bot.
+- Builder's tools against a real MO2 instance and Nexus from inside the app.
+- The button does not carry OpenAI's logo; the documentation asks for approved
+  ChatGPT branding. Check this before sharing Pip.
 
 ## Next
 
@@ -182,12 +197,8 @@ Not checked:
 - Register Pip as a Nexus application, and later its own Nexus login (OAuth),
   before Pip is shared beyond private testing (see DECISIONS).
 - Check the VNV example against the current guide (order, files, new entries).
-- Builder needs Nexus and the instance from inside the sandbox. Likely fix: a
-  read-only `pipnv mcp` server (search, mod, fomod, check) passed to the thread
-  as an MCP server, if Codex runs MCP servers outside the sandbox as the user
-  (unverified). Running Builder with `danger-full-access` would work but drops
-  the sandbox; putting the Nexus key in its environment could leak it into
-  transcripts.
+- Sign in from the app with a real ChatGPT account and run a turn that
+  searches Nexus, reads the guide and edits the recipe.
 - Desktop app: re-planning after a single toggle costs a Nexus round trip;
   reuse the lock for mods whose entries did not change.
 - Later: an installer.

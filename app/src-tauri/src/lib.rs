@@ -1,7 +1,7 @@
-//! The Pip desktop shell: Tauri commands over pip-core (`pack.rs`) and a
-//! child `codex app-server` for Builder (`codex.rs`).
+//! The Pip desktop shell: Tauri commands over pip-core (`pack.rs`) and
+//! Builder, Pip's own agent on the person's ChatGPT plan (`builder/`).
 
-mod codex;
+mod builder;
 mod pack;
 
 use tauri::Manager;
@@ -11,7 +11,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .manage(codex::Codex::default())
+        .manage(builder::Builder::default())
         .invoke_handler(tauri::generate_handler![
             pack::packs,
             pack::load_pack,
@@ -28,21 +28,26 @@ pub fn run() {
             pack::play,
             pack::open_path,
             pack::folders,
-            codex::codex_start,
-            codex::codex_send,
-            codex::codex_stop,
-            codex::codex_context,
-            codex::proposal_begin,
-            codex::proposal_check,
-            codex::proposal_accept,
-            codex::proposal_discard,
-            codex::open_url,
+            builder::builder_status,
+            builder::builder_login,
+            builder::builder_cancel_login,
+            builder::builder_logout,
+            builder::builder_welcomed,
+            builder::builder_models,
+            builder::builder_threads,
+            builder::builder_thread,
+            builder::builder_send,
+            builder::builder_stop,
+            builder::proposal_check,
+            builder::proposal_accept,
+            builder::proposal_discard,
+            builder::open_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Pip")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                app.state::<codex::Codex>().stop();
+                app.state::<builder::Builder>().stop();
             }
         });
 }
