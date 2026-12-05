@@ -1,5 +1,5 @@
 <script>
-  import { app, markStep, toggleEnabled, decide, findPendingTurn } from "./state.svelte.js";
+  import { app, pack, markStep, toggleEnabled, decide, findPendingTurn } from "./state.svelte.js";
   import { bytes } from "./format.js";
 
   let { row } = $props();
@@ -9,10 +9,8 @@
     m.target === "game-root" ? "The game folder, next to FalloutNV.exe. Pip keeps a list of what it put there." : m.target === "manual" ? null : "Its own mod folder in Mod Organizer 2.",
   );
 
-  function decidePending(accept) {
-    const t = findPendingTurn();
-    if (t) decide(t, accept);
-  }
+  // The proposal may come from a conversation that isn't open in Builder.
+  const decidePending = (accept) => decide(findPendingTurn(), accept);
 </script>
 
 <section class="detail" aria-label="Details for {m.name}">
@@ -33,12 +31,12 @@
         <button class="btn small primary" onclick={() => decidePending(true)}>Accept changes</button>
       {:else if m.target === "manual"}
         {#if m.status === "done"}
-          <button class="btn small" onclick={() => markStep(m, false)}>Mark as not done</button>
+          <button class="btn small" disabled={!!pack.proposal} onclick={() => markStep(m, false)}>Mark as not done</button>
         {:else if m.enabled}
-          <button class="btn small primary" onclick={() => markStep(m, true)}>Mark as done</button>
+          <button class="btn small primary" disabled={!!pack.proposal} onclick={() => markStep(m, true)}>Mark as done</button>
         {/if}
       {:else}
-        <button class="btn small" onclick={() => toggleEnabled(m)}>{m.enabled ? "Turn off" : "Turn on"}</button>
+        <button class="btn small" disabled={!!pack.proposal} onclick={() => toggleEnabled(m)}>{m.enabled ? "Turn off" : "Turn on"}</button>
       {/if}
     </div>
   </div>

@@ -6,14 +6,16 @@
 </script>
 
 <footer class="status">
+  {#if app.nexus}
+    <span><span class="dot" class:ok={app.nexus.connected && app.nexus.premium}></span>{app.nexus.connected ? (app.nexus.premium ? "Nexus Premium" : "Nexus, not Premium") : "Nexus not connected"}</span>
+  {/if}
   {#if app.setup}
-    <span><span class="dot ok"></span>Nexus Premium</span>
     <span>MO2 {app.setup.mo2.running ? "is running" : "closed"}</span>
-    <span>xNVSE {app.setup.game.xnvse}</span>
+    <span>{app.setup.game.xnvse ? `xNVSE ${app.setup.game.xnvse}` : "No xNVSE"}</span>
   {/if}
   <span class="grow"></span>
   {#if pack.installing}
-    <span class="amber">Installing {pack.installing.current}, {bytes(pack.installing.done)} of {bytes(pack.installing.total)}</span>
+    <span class="amber">{#if pack.installing.phase === "plan"}Asking Nexus which files the list means…{:else if pack.installing.phase === "install"}Installing {pack.installing.current}{:else}Downloading, {bytes(pack.installing.done)} of {bytes(pack.installing.total)}{/if}</span>
   {/if}
   {#if builder.account}
     <span>Builder: {model?.displayName}, {effortLabel[builder.effort]?.toLowerCase()}{builder.working ? ", working" : ""}</span>
@@ -27,6 +29,7 @@
   }
   .grow { flex: 1; }
   .dot { display: inline-block; width: 6px; height: 6px; border-radius: 2px; margin-right: 6px; vertical-align: 1px; }
+  .dot { background: var(--amber); }
   .dot.ok { background: var(--ok); }
   .amber { color: var(--amber); }
 </style>

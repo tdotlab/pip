@@ -134,8 +134,11 @@ impl ModEntry {
 impl Recipe {
     pub fn load(path: &Path) -> Result<Recipe> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let recipe: Recipe = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        Ok(recipe)
+        Recipe::parse(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> Result<Recipe> {
+        Ok(toml::from_str(text)?)
     }
 
     /// Offline validation. Returns warnings; errors are returned as `Err`.
@@ -198,9 +201,137 @@ impl Recipe {
     }
 }
 
+/// Turn one mod of a recipe file on or off, keeping the file's comments and
+/// layout. `enabled = true` is the default, so turning a mod on removes the key.
+pub fn set_enabled(path: &Path, name: &str, enabled: bool) -> Result<()> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let out = set_enabled_text(&text, name, enabled)?;
+    crate::mo2::write_atomic(path, &out)
+}
+
+fn set_enabled_text(text: &str, name: &str, enabled: bool) -> Result<String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().context("parsing the recipe")?;
+    let mods = doc
+        .get_mut("mod")
+        .and_then(|m| m.as_array_of_tables_mut())
+        .ok_or_else(|| anyhow::anyhow!("the recipe has no [[mod]] entries"))?;
+    let entry = mods
+        .iter_mut()
+        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+        .ok_or_else(|| anyhow::anyhow!("no mod named \"{name}\" in the recipe"))?;
+    if enabled {
+        entry.remove("enabled");
+    } else {
+        entry["enabled"] = toml_edit::value(false);
+    }
+    Ok(doc.to_string())
+}
+
+/// What an edit did to a recipe's mod list, by mod name.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct RecipeDiff {
+    /// New mods, each with the name of the mod it now follows (None: first).
+    pub adds: Vec<(Option<String>, String)>,
+    pub removes: Vec<String>,
+    /// Mods in both, with what changed about them in plain words.
+    pub changes: Vec<(String, String)>,
+}
+
+impl RecipeDiff {
+    pub fn is_empty(&self) -> bool {
+        self.adds.is_empty() && self.removes.is_empty() && self.changes.is_empty()
+    }
+}
+
+/// Compare two versions of a recipe. A mod whose neighbour among the mods
+/// both versions share is different counts as moved.
+pub fn diff(before: &Recipe, after: &Recipe) -> RecipeDiff {
+    let names = |r: &Recipe| r.mods.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+    let (b_names, a_names) = (names(before), names(after));
+    let mut d = RecipeDiff::default();
+    for (i, m) in after.mods.iter().enumerate() {
+        if !b_names.contains(&m.name) {
+            d.adds.push((i.checked_sub(1).map(|j| a_names[j].clone()), m.name.clone()));
+        }
+    }
+    d.removes = b_names.iter().filter(|n| !a_names.contains(n)).cloned().collect();
+    let shared = |v: &[String], other: &[String]| v.iter().filter(|n| other.contains(n)).cloned().collect::<Vec<_>>();
+    let (b_shared, a_shared) = (shared(&b_names, &a_names), shared(&a_names, &b_names));
+    let prev =
+        |v: &[String], n: &str| v.iter().position(|x| x == n).and_then(|i| i.checked_sub(1)).map(|i| v[i].clone());
+    for m in &after.mods {
+        let Some(old) = before.mods.iter().find(|x| x.name == m.name) else { continue };
+        let what: Vec<&str> = [
+            ("source", old.source_label() != m.source_label()),
+            ("files", old.files != m.files),
+            ("installer choices", old.fomod != m.fomod || old.subdir != m.subdir),
+            ("target", old.target != m.target),
+            ("category", old.category != m.category),
+            ("why", old.why != m.why),
+            ("steps", old.steps != m.steps),
+            (if m.enabled { "switched on" } else { "switched off" }, old.enabled != m.enabled),
+            ("moved", prev(&b_shared, &m.name) != prev(&a_shared, &m.name)),
+        ]
+        .into_iter()
+        .filter_map(|(label, changed)| changed.then_some(label))
+        .collect();
+        if !what.is_empty() {
+            d.changes.push((m.name.clone(), what.join(", ")));
+        }
+    }
+    d
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_reports_adds_removes_and_changes() {
+        let before = parse(
+            r#"
+            [pack]
+            name = "t"
+            [[mod]]
+            name = "A"
+            nexus = 1
+            [[mod]]
+            name = "B"
+            nexus = 2
+            [[mod]]
+            name = "C"
+            nexus = 3
+            "#,
+        );
+        let after = parse(
+            r#"
+            [pack]
+            name = "t"
+            [[mod]]
+            name = "New first"
+            nexus = 9
+            [[mod]]
+            name = "C"
+            nexus = 3
+            files = ["Main"]
+            [[mod]]
+            name = "A"
+            nexus = 1
+            enabled = false
+            [[mod]]
+            name = "D"
+            nexus = 4
+            "#,
+        );
+        let d = diff(&before, &after);
+        assert_eq!(d.adds, vec![(None, "New first".to_string()), (Some("A".to_string()), "D".to_string())]);
+        assert_eq!(d.removes, vec!["B".to_string()]);
+        assert_eq!(
+            d.changes,
+            vec![("C".to_string(), "files, moved".to_string()), ("A".to_string(), "switched off, moved".to_string())]
+        );
+        assert!(diff(&before, &before).is_empty());
+    }
 
     fn parse(s: &str) -> Recipe {
         toml::from_str(s).unwrap()
@@ -264,5 +395,29 @@ mod tests {
     fn missing_why_is_a_warning() {
         let r = parse("[pack]\nname='t'\n[[mod]]\nname='x'\nnexus=1\n");
         assert_eq!(r.validate().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn set_enabled_keeps_comments() {
+        let text = "# My pack
+[pack]
+name = \"t\"
+
+# Bug fixes
+[[mod]]
+name = \"A\"
+nexus = 1 # pinned
+
+[[mod]]
+name = \"B\"
+nexus = 2
+";
+        let off = set_enabled_text(text, "A", false).unwrap();
+        assert!(off.contains("# Bug fixes") && off.contains("nexus = 1 # pinned"), "{off}");
+        let r: Recipe = toml::from_str(&off).unwrap();
+        assert!(!r.mods[0].enabled && r.mods[1].enabled);
+        let on = set_enabled_text(&off, "A", true).unwrap();
+        assert_eq!(on, text);
+        assert!(set_enabled_text(text, "C", false).is_err());
     }
 }

@@ -14,27 +14,38 @@ writes MO2 files directly; the skill tells it to go through `pipnv`.
 ## Desktop app
 
 `app/` is a Svelte 5 front end (plain JavaScript, runes) in a Tauri 2 window.
-The window talks to two things, both mocked for now with the shapes the real
-ones return:
+In a browser (`npm run dev`) it runs on mocks in `src/lib/mock/`, shaped like
+the real data; inside the app it talks to two real back ends.
 
-- `src/lib/backend.js`: the pack, plugins, setup and install. These become
-  Tauri commands that call `pip-core`.
-- `src/lib/codex.js`: Builder. The shell will spawn `codex app-server` and
-  forward its JSON-RPC both ways. The mock uses the same method names
-  (`account/login/start`, `model/list`, `thread/start`, `turn/start`,
-  `item/*` notifications) and item types (reasoning, commandExecution,
-  webSearch, fileChange, agentMessage).
+- `src/lib/backend.js` calls Tauri commands in `app/src-tauri/src/pack.rs`:
+  load and pick packs, setup facts, plugins, turn a mod on or off, mark a manual
+  step done, install (plan if the lock is stale, then `apply`, with
+  `install-progress` events), play through MO2. They call `pip-core` directly;
+  read-only views come from `pip_core::view`. The app's own settings (current
+  recipe, instance) are in `%APPDATA%\pip\desktop.json`.
+- `src/lib/codex.js` is the Codex app-server client. `app/src-tauri/src/codex.rs`
+  only spawns `codex app-server` (with pipnv's folder first on PATH) and pipes
+  lines: one `codex` event per stdout line, `codex_send` for stdin. The JS side
+  owns the protocol: request ids, the `initialize` handshake, and answers to
+  server requests (approvals are declined, everything else gets "method not
+  found").
 
-App state lives in `src/lib/state.svelte.js`. Builder's edits arrive as a
-fileChange approval on the recipe; the window shows it as a proposal and as
-amber rows in the mod list, and answers the approval when the person accepts or
-discards.
+Builder's threads run with the recipe's folder as cwd, the Builder role plus
+the skill as developer instructions, `approvalPolicy: never` and a
+`workspace-write` sandbox with network. Proposals do not use Codex approvals:
+before each turn `proposal_begin` snapshots the recipe text in memory, and after
+`turn/completed` `proposal_check` diffs the file against it
+(`recipe::diff`: adds with their position, removes, changes in plain words).
+Accept drops the snapshot; Discard writes it back. While a proposal waits, the
+mod list, manual steps and Install are locked.
+
+App state lives in `src/lib/state.svelte.js`.
 
 ## pip-core modules
 
 | Module | Job |
 |---|---|
-| `recipe` | TOML schema (`[pack]`, `[[mod]]`), offline validation. Targets: `data` (MO2 mod), `game-root` (next to FalloutNV.exe), `manual` (steps shown to the user). |
+| `recipe` | TOML schema (`[pack]`, `[[mod]]`), offline validation; `set_enabled` edits one mod in place (toml_edit, comments kept) and `diff` compares two versions for the app's proposals. Targets: `data` (MO2 mod), `game-root` (next to FalloutNV.exe), `manual` (steps shown to the user). |
 | `lock` | `plan()` resolves a recipe through the `Remote` trait into a `Lock` (exact file IDs, names, sizes). `recipe_hash` makes stale locks detectable. Fingerprints per mod drive idempotent installs. |
 | `nexus` | Nexus API: v1 REST (`apikey` header) for user, mod, files, download links; v2 GraphQL for search. Downloads stream to `.part` and are size-checked. Implements `Remote`. |
 | `config` | Nexus API key: `NEXUS_API_KEY`, else `%APPDATA%\pip\nexus.key`, else MO2's stored login (Windows Credential Manager, `ModOrganizer2_APIKEY`, UTF-16). |
@@ -44,6 +55,7 @@ discards.
 | `plugins` | Read plugin headers (esplugin), order plugins (base masters, masters, then the rest; stable topological sort over the user's existing order), check masters and limits. |
 | `mo2` | Find and read instances (`ModOrganizer.ini`, Qt INI values), parse/merge/write `modlist.txt`, `plugins.txt`, `loadorder.txt`, `meta.ini`, download `.meta`; detect a running MO2. |
 | `apply` | The only writer. Order per run: refuse if MO2 runs; for each changed mod fetch, unpack to `pip/staging`, build the folder, swap it into `mods/`; copy game-root files with backup; save state after each mod; back up the profile; merge the modlist; rewrite plugin files; run the check. Also `health()` for `pipnv check` and `single_archive_lock()` for `pipnv install`. |
+| `view` | Read-only views for the app: the pack with each mod's install status, the load order with where each plugin comes from, setup facts (game, 4GB patch, MO2, xNVSE). |
 | `paths` | Case-insensitive path lookup and merge, path safety. |
 
 ## On-disk state

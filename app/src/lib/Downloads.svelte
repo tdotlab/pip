@@ -1,16 +1,16 @@
 <script>
-  import { pack } from "./state.svelte.js";
+  import { pack, openFolder } from "./state.svelte.js";
   import { bytes, plural } from "./format.js";
 
-  // One row per archive the pack uses. Mods that aren't installed yet haven't
-  // been downloaded either: Install does both.
+  // One row per archive the pack uses, as its lock knows them. "done" means
+  // the archive is in Mod Organizer's downloads folder at the expected size.
   const all = $derived(
     pack.mods
-      .filter((m) => m.target !== "manual")
-      .flatMap((m) => m.files.filter((f) => f.size).map((f) => ({ mod: m.name, ...f, done: m.status !== "new" && m.status !== "update" }))),
+      .filter((m) => m.target !== "manual" && m.enabled)
+      .flatMap((m) => m.files.map((f) => ({ mod: m.name, ...f, done: f.downloaded }))),
   );
   const files = $derived(all.filter((f) => f.done));
-  const total = $derived(files.reduce((s, f) => s + f.size, 0));
+  const total = $derived(files.reduce((s, f) => s + (f.size || 0), 0));
   const sorted = $derived([...all.filter((f) => !f.done), ...files]);
 </script>
 
@@ -18,7 +18,7 @@
   <span>{plural(files.length, "archive")} kept in Mod Organizer's downloads folder</span>
   <span class="weak">{bytes(total)}</span>
   <span class="grow"></span>
-  <button class="btn small">Open folder</button>
+  <button class="btn small" onclick={() => openFolder("downloads")}>Open folder</button>
 </div>
 
 <div class="table">
@@ -30,7 +30,7 @@
       <span class="r weak">{f.version ?? ""}</span>
       <span class="r">{bytes(f.size)}</span>
       <span class="st" class:wait={!f.done}>
-        {#if f.done}Downloaded{:else if pack.installing?.current === f.mod}Downloading{:else}Waiting for Install{/if}
+        {#if f.done}Downloaded{:else if pack.installing?.phase === "download"}Downloading{:else}Waiting for Install{/if}
       </span>
     </div>
   {/each}

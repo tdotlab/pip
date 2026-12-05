@@ -20,13 +20,15 @@ cargo fmt --all
 
 Desktop app (`app/`, see `docs/DESIGN.md`): Svelte 5 in plain JavaScript, no
 TypeScript. `npm run dev` serves it on port 1430; `npx tauri build --no-bundle`
-builds the exe. Keep the mocks in `src/lib/backend.js` and `codex.js` shaped
-like the real pip-core and Codex app-server data.
+builds the exe. Keep the mocks in `src/lib/mock/` (used by `backend.js` and
+`codex.js` outside the app) shaped like the real pip-core and Codex app-server data.
 
 ## Rules
 
-- All disk changes go through `pip-core::apply`; it backs up the profile first and
-  never touches mod folders Pip did not create (without `--force`).
+- All changes to MO2 and the game folder go through `pip-core::apply`; it backs
+  up the profile first and never touches mod folders Pip did not create (without
+  `--force`). The app also edits the recipe (`recipe::set_enabled`) and marks
+  manual steps in `pip/state.json` (`apply::mark_step`).
 - Tests must run offline. Network goes through the `lock::Remote` trait; tests
   use `FakeRemote`. Build fixtures with `archive::tests::make_zip` and
   `plugins::tests::write_plugin`.

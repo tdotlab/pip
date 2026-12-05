@@ -4,34 +4,52 @@
   import { ago } from "./format.js";
 
   let data = $state(null);
+  let error = $state(null);
   let checking = $state(false);
   let sel = $state(null);
 
-  onMount(async () => (data = await backend.plugins()));
-
-  async function recheck() {
+  async function check() {
     checking = true;
-    await new Promise((r) => setTimeout(r, 700));
-    data = { ...(await backend.plugins()), checkedAt: Date.now() };
+    try {
+      const v = await backend.plugins();
+      // MO2 numbers only the active plugins, in load order.
+      let n = 0;
+      v.plugins.forEach((p) => (p.index = p.active ? n++ : null));
+      data = { ...v, checkedAt: Date.now() };
+      error = null;
+    } catch (e) {
+      error = String(e?.message ?? e);
+    }
     checking = false;
   }
 
+  onMount(check);
+
+  const active = $derived(data?.plugins.filter((p) => p.active).length ?? 0);
   const selected = $derived(data?.plugins.find((p) => p.name === sel));
   const hex = (i) => i.toString(16).toUpperCase().padStart(2, "0");
 </script>
 
-{#if data}
+{#if error}
+  <div class="banner bad">
+    <span class="mark"></span>
+    <div class="msg"><strong>Couldn't read the load order.</strong> <span class="weak">{error}</span></div>
+    <button class="btn small" onclick={check} disabled={checking}>{checking ? "Checking…" : "Try again"}</button>
+  </div>
+{:else if data}
   <div class="banner" class:bad={data.problems.length}>
     <span class="mark"></span>
     <div class="msg">
       {#if data.problems.length}
-        <strong>{data.problems.length} problems.</strong>
+        <strong>{data.problems.length === 1 ? "1 problem" : `${data.problems.length} problems`} in profile {data.profile}.</strong>
+        <ul class="problems">{#each data.problems as line}<li>{line}</li>{/each}</ul>
       {:else}
         <strong>Every plugin has its masters, in a working order.</strong>
-        <span class="weak">{data.plugins.length} plugins active. Checked {ago(data.checkedAt)}.</span>
+        <span class="weak">{active} plugins active in profile {data.profile}. Checked {ago(data.checkedAt)}.</span>
       {/if}
+      {#each data.warnings as w}<span class="weak warn">{w}</span>{/each}
     </div>
-    <button class="btn small" onclick={recheck} disabled={checking}>{checking ? "Checking…" : "Check again"}</button>
+    <button class="btn small" onclick={check} disabled={checking}>{checking ? "Checking…" : "Check again"}</button>
   </div>
 
   <div class="table" role="grid" aria-label="Load order">
@@ -40,10 +58,10 @@
     </div>
     {#each data.plugins as p (p.name)}
       <div class="row" class:sel={sel === p.name} role="row" aria-selected={sel === p.name} tabindex="-1" onclick={() => (sel = p.name)} onkeydown={() => {}}>
-        <span class="c-i">{hex(p.index)}</span>
-        <span class="c-on"><input type="checkbox" class="check" checked={p.active} aria-label="Active" disabled={p.mod === "Base game"} /></span>
-        <span class="nm" class:master={p.kind === "master"}>{p.name}</span>
-        <span class="from" class:base={p.mod === "Base game"}>{p.mod}</span>
+        <span class="c-i">{p.index == null ? "" : hex(p.index)}</span>
+        <span class="c-on"><input type="checkbox" class="check" checked={p.active} aria-label="Active" disabled title="Tick plugins in Mod Organizer" /></span>
+        <span class="nm" class:master={p.master} class:off={!p.active}>{p.name}</span>
+        <span class="from" class:base={p.from === "Game"}>{p.from === "Game" ? "Base game" : p.from}</span>
         <span class="c-m">{p.masters.length || ""}</span>
       </div>
     {/each}
@@ -52,7 +70,7 @@
   {#if selected}
     <div class="detail">
       <h2>{selected.name}</h2>
-      <p class="weak">{selected.kind === "master" ? "Master file" : "Plugin"} from {selected.mod}</p>
+      <p class="weak">{selected.master ? "Master file" : "Plugin"} from {selected.from === "Game" ? "the base game" : selected.from}{selected.active ? "" : ", not active"}</p>
       {#if selected.masters.length}
         <h3>Needs these to load first</h3>
         <ul>{#each selected.masters as m}<li><span class="okmark"></span>{m}</li>{/each}</ul>
@@ -83,6 +101,10 @@
   .c-m { text-align: right; color: var(--weak); font-size: 13px; }
   .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .nm.master { color: var(--strong); }
+  .nm.off { color: var(--weak); }
+  .problems { list-style: none; margin: 2px 0 0; padding: 0; columns: 1; width: 100%; }
+  .problems li { padding: 1px 0; color: var(--text); }
+  .warn { width: 100%; }
   .from { color: var(--text); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .from.base { color: var(--weak); }
   .detail { flex: none; height: 200px; overflow: auto; padding: 12px 16px; border-top: 1px solid var(--line); background: var(--side); }

@@ -122,7 +122,7 @@
             {#if m.target === "manual"}
               <span class="stepmark" class:done={m.status === "done"} title={m.status === "done" ? "Done" : "Manual step"}></span>
             {:else}
-              <input type="checkbox" class="check" checked={m.enabled} disabled={!!r.change} aria-label="Enable {m.name}" onclick={(e) => e.stopPropagation()} onchange={() => toggleEnabled(m)} />
+              <input type="checkbox" class="check" checked={m.enabled} disabled={!!r.change || !!pack.proposal} aria-label="Enable {m.name}" onclick={(e) => e.stopPropagation()} onchange={() => toggleEnabled(m)} />
             {/if}
           </span>
           <span class="c-name">

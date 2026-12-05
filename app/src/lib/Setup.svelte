@@ -1,24 +1,41 @@
 <script>
-  import { app, builder, signIn, signOut } from "./state.svelte.js";
+  import { app, builder, signIn, signOut, chooseInstance, refreshNexus, openFolder } from "./state.svelte.js";
   import { effortLabel } from "./format.js";
+  import Menu from "./Menu.svelte";
 
   const s = $derived(app.setup);
+  const n = $derived(app.nexus);
+  const via = { MO2: "through Mod Organizer's login", file: "with a key saved by pipnv", env: "with the NEXUS_API_KEY variable" };
+  const instanceItems = $derived(
+    app.instances.map(([name, path]) => ({ label: name, hint: path, checked: name === s?.mo2.instance, onselect: () => chooseInstance(name) })),
+  );
   const model = $derived(builder.models.find((m) => m.id === builder.model));
 </script>
 
-{#if s}
-  <div class="page">
+<div class="page">
+  {#if !s}
+    <section>
+      <h2>Mod Organizer 2</h2>
+      <p class="todo">{app.setupError ?? "Looking for Mod Organizer…"}</p>
+      {#if app.instances.length}
+        <p class="weak">Pick the instance that runs New Vegas:</p>
+        <Menu items={instanceItems} class="btn small" width={340}>{#snippet button()}Choose an instance{/snippet}</Menu>
+      {:else}
+        <p class="weak note">Pip installs into a Mod Organizer 2 instance set up for Fallout: New Vegas. Create one in Mod Organizer, then come back here.</p>
+      {/if}
+    </section>
+  {:else}
     <section>
       <h2>Game</h2>
       <dl>
         <dt>Fallout: New Vegas</dt>
-        <dd>{s.game.store} <span class="path">{s.game.path}</span></dd>
+        <dd>{s.game.store ?? ""} <span class="path">{s.game.path ?? "Not set in the instance"}</span></dd>
         <dt>4GB patch</dt>
-        <dd>{#if s.game.patched4gb}<span class="ok">Patched</span> <span class="weak">The original is kept as FalloutNV_backup.exe.</span>{:else}<span class="todo">Not patched</span>{/if}</dd>
+        <dd>{#if s.game.patched4gb}<span class="ok">Patched</span> <span class="weak">The original is kept as FalloutNV_backup.exe.</span>{:else if s.game.patched4gb === false}<span class="todo">Not patched</span> <span class="weak">Play starts the game through nvse_loader.exe until it is.</span>{:else}<span class="weak">Couldn't read FalloutNV.exe</span>{/if}</dd>
         <dt>Script extender</dt>
         <dd>{#if s.game.xnvse}<span class="ok">xNVSE {s.game.xnvse}</span>{:else}<span class="todo">Not installed</span>{/if}</dd>
         <dt>DLC</dt>
-        <dd>All {s.game.dlc} official add-ons found</dd>
+        <dd>{#if s.game.dlc === s.game.dlcTotal}All {s.game.dlc} official add-ons found{:else}<span class="todo">{s.game.dlc} of {s.game.dlcTotal} official add-ons found</span>{/if}</dd>
       </dl>
     </section>
 
@@ -26,11 +43,12 @@
       <h2>Mod Organizer 2</h2>
       <dl>
         <dt>Instance</dt>
-        <dd>{s.mo2.instance} <span class="weak">MO2 {s.mo2.version}</span> <button class="btn small quiet">Change</button></dd>
+        <dd>{s.mo2.instance} {#if s.mo2.version}<span class="weak">MO2 {s.mo2.version}</span>{/if}
+          {#if app.instances.length > 1}<Menu items={instanceItems} width={340}>{#snippet button()}Change{/snippet}</Menu>{/if}</dd>
         <dt>Profile</dt>
-        <dd>{s.mo2.profile}{#if s.mo2.profileSaves} <span class="weak">with its own saves, so the saves in My Games stay untouched</span>{/if}</dd>
+        <dd>{s.mo2.profile}{#if s.mo2.profileSaves} <span class="weak">with its own saves, so the saves in My Games stay untouched</span>{:else} <span class="todo">shares the saves in My Games.</span> <span class="weak">Turn on profile-specific saves in Mod Organizer's profile settings to keep testing away from them.</span>{/if}</dd>
         <dt>Folder</dt>
-        <dd><span class="path">{s.mo2.path}</span></dd>
+        <dd><span class="path">{s.mo2.path}</span> <button class="btn small quiet" onclick={() => openFolder("mods")}>Open mods folder</button></dd>
         <dt>Status</dt>
         <dd>{s.mo2.running ? "Running. Close it before installing." : "Closed"}</dd>
       </dl>
@@ -40,7 +58,14 @@
       <h2>Nexus Mods</h2>
       <dl>
         <dt>Account</dt>
-        <dd>{#if s.nexus.connected}<span class="ok">Connected</span> <span class="weak">through Mod Organizer's login{s.nexus.premium ? ", Premium" : ""}</span>{:else}<span class="todo">Not connected</span>{/if}</dd>
+        <dd>
+          {#if !n}<span class="weak">Checking…</span>
+          {:else if n.connected}<span class="ok">Connected</span> <span class="weak">as {n.name} {via[n.via] ?? ""}</span>
+            {#if !n.premium}<span class="todo">Not Premium, so Pip can't download for you.</span>{/if}
+          {:else}<span class="todo">Not connected</span> <span class="weak">{n.error}</span>
+            <span class="weak">Click Connect to Nexus in Mod Organizer's settings, then</span> <button class="btn small quiet" onclick={refreshNexus}>Check again</button>
+          {/if}
+        </dd>
         <dt></dt>
         <dd class="weak note">Downloads go through your own account, so they count the same as clicking Download on the site. Premium is needed for Pip to download for you.</dd>
       </dl>
@@ -61,13 +86,19 @@
         <dt>Default model</dt>
         <dd>{model?.displayName ?? builder.model}, {effortLabel[builder.effort]} reasoning</dd>
         <dt>What it may do</dt>
-        <dd>Search Nexus, read mod pages and the guide, and edit this pack's recipe after you accept. It can't install, delete or launch anything.</dd>
+        <dd>Search Nexus, read mod pages and the guide, run Pip's checks, and edit this pack's recipe. Each edit waits for you to accept or discard it. It is told never to install anything or start the game; Install stays your button.</dd>
         <dt>Codex</dt>
-        <dd class="weak">{s.codex.version}, bundled with Pip</dd>
+        <dd>
+          {#if builder.codexVersion}<span class="weak">{builder.codexVersion}</span>
+          {:else}<span class="todo">Not found.</span> <span class="weak">Install the Codex app or the Codex command line, then restart Pip.</span>
+          {/if}
+          {#if builder.error}<span class="todo">{builder.error}</span>{/if}
+          {#if builder.codexVersion && !builder.pipnv}<span class="todo">pipnv isn't next to Pip or on PATH, so Builder can't run Pip's commands.</span>{/if}
+        </dd>
       </dl>
     </section>
-  </div>
-{/if}
+  {/if}
+</div>
 
 <style>
   .page { overflow: auto; padding: 8px 28px 40px; }

@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "What the Pip window may ask of the shell",
   "windows": ["main"],
-  "permissions": ["core:default", "opener:default"]
+  "permissions": ["core:default", "opener:default", "dialog:default"]
 }

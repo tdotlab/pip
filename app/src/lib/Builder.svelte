@@ -1,6 +1,6 @@
 <script>
   import { tick } from "svelte";
-  import { app, builder, openThread, newThread, send, stop, signIn, remember } from "./state.svelte.js";
+  import { app, builder, openThread, newThread, send, stop, signIn, cancelSignIn, remember } from "./state.svelte.js";
   import { effortLabel, until } from "./format.js";
   import Menu from "./Menu.svelte";
   import Turn from "./Turn.svelte";
@@ -18,7 +18,7 @@
     { label: "New chat", onselect: newThread },
     { separator: true },
     { heading: "Earlier" },
-    ...builder.threads.map((t) => ({ label: t.preview, checked: t.id === builder.threadId, onselect: () => openThread(t.id) })),
+    ...builder.threads.map((t) => ({ label: t.preview || "Untitled chat", checked: t.id === builder.threadId, onselect: () => openThread(t.id) })),
   ]);
 
   const modelItems = $derived(
@@ -88,7 +88,7 @@
     <h2>Builder</h2>
     {#if builder.account}
       <Menu items={threadItems} class="btn quiet small thread" width={300}>
-        {#snippet button()}<span class="tname">{thread ? thread.preview : "New chat"}</span>{/snippet}
+        {#snippet button()}<span class="tname">{thread?.preview || "New chat"}</span>{/snippet}
       </Menu>
     {/if}
     <button class="btn quiet small hide" onclick={() => (app.builderOpen = false)} title="Hide Builder">Hide</button>
@@ -96,6 +96,16 @@
 
   {#if !builder.ready}
     <div class="center weak">Starting Codex…</div>
+  {:else if !builder.connected}
+    <div class="signin">
+      <p class="lead">Builder runs on Codex, and Pip couldn't start it.</p>
+      {#if !builder.codexVersion}
+        <p>Install the Codex app or the Codex command line, then restart Pip.</p>
+      {:else}
+        <p class="weak">{builder.error}</p>
+      {/if}
+      <p class="weak fine">You can build and install lists without Builder.</p>
+    </div>
   {:else if !builder.account}
     <div class="signin">
       <p class="lead">Builder searches Nexus, reads mod pages and the Viva New Vegas guide, and drafts changes to your list.</p>
@@ -105,11 +115,10 @@
         <div class="waiting">
           <span class="pulse"></span>
           <span>Finish signing in in your browser.</span>
-          <button class="btn small quiet" onclick={() => (builder.signingIn = false)}>Cancel</button>
+          <button class="btn small quiet" onclick={cancelSignIn}>Cancel</button>
         </div>
       {:else}
         <button class="btn primary big" onclick={signIn}>Sign in with ChatGPT</button>
-        <button class="btn quiet small key">Use an OpenAI API key instead</button>
       {/if}
       <p class="weak fine">Pip opens your browser for this and never sees your password. You can build and install lists without Builder.</p>
     </div>
@@ -177,7 +186,6 @@
   .signin p { margin: 0 0 10px; }
   .signin .lead { color: var(--strong); font-size: 15.5px; line-height: 1.45; }
   .big { height: 36px; padding: 0 16px; margin-top: 8px; font-size: 15px; }
-  .key { margin-top: 6px; color: var(--weak); padding-left: 2px; }
   .fine { font-size: 12.5px; margin-top: 18px !important; }
   .waiting { display: flex; align-items: center; gap: 10px; margin-top: 8px; color: var(--strong); }
   .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--amber); animation: pulse 1.2s ease-in-out infinite; }

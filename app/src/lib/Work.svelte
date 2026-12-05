@@ -40,8 +40,15 @@
   });
   const running = $derived(items.findLast((i) => i.type === "commandExecution" && i.status === "inProgress"));
 
+  // Codex wraps each command in a shell call, e.g. "C:\...\pwsh.exe" -Command '...'. Show only the inner command.
+  const wrapper = /^(?:"[^"]*?(?:pwsh|powershell|bash|cmd)(?:\.exe)?"|\S*?(?:pwsh|powershell|bash|cmd)(?:\.exe)?)\s+(?:-NoProfile\s+)?(?:-Command|-lc|-c|\/c)\s+/i;
+
   function name(cmd) {
-    return cmd.replace(/^(bash -lc |pwsh -c )/, "").replace(/^['"]|['"]$/g, "");
+    const inner = cmd.replace(wrapper, "");
+    if (inner === cmd) return cmd;
+    const m = inner.match(/^'([\s\S]*)'$/);
+    if (m) return m[1].replaceAll("''", "'");
+    return inner.replace(/^"([\s\S]*)"$/, "$1");
   }
 
   function editLabel(e) {

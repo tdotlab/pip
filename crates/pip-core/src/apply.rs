@@ -17,7 +17,7 @@ use crate::plugins::{self, CheckReport, PluginInfo};
 use crate::recipe::Target;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +46,9 @@ pub struct State {
     pub pack: Option<String>,
     #[serde(default)]
     pub mods: BTreeMap<String, ModRecord>,
+    /// Manual steps the person has marked done, by lowercase name.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub steps_done: BTreeSet<String>,
 }
 
 impl State {
@@ -63,6 +66,18 @@ impl State {
         fs::write(State::path(inst), serde_json::to_string_pretty(self)? + "\n")?;
         Ok(())
     }
+}
+
+/// Record that a manual step is done (or not). Only `pip/state.json` changes.
+pub fn mark_step(inst: &Instance, name: &str, done: bool) -> Result<()> {
+    let mut state = State::load(inst)?;
+    let key = name.to_lowercase();
+    if done {
+        state.steps_done.insert(key);
+    } else {
+        state.steps_done.remove(&key);
+    }
+    state.save(inst)
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -592,7 +607,7 @@ pub fn single_archive_lock(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::archive::tests::make_zip;
     use crate::lock::{plan, tests::FakeRemote};
@@ -606,7 +621,7 @@ mod tests {
     }
 
     /// A fake portable MO2 instance with a game folder and a Default profile.
-    fn instance(root: &Path) -> Instance {
+    pub(crate) fn instance(root: &Path) -> Instance {
         let game = root.join("game");
         fs::create_dir_all(game.join("Data")).unwrap();
         fs::write(game.join("FalloutNV.exe"), b"exe").unwrap();

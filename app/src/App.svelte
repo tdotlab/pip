@@ -1,6 +1,7 @@
 <script>
   import { onMount } from "svelte";
-  import { app, loadAll, initBuilder, openThread, builder } from "./lib/state.svelte.js";
+  import { app, pack, loadAll, initBuilder, openThread, builder, openRecipe, newPack } from "./lib/state.svelte.js";
+  import { inApp, openUrl } from "./lib/backend.js";
   import TopBar from "./lib/TopBar.svelte";
   import Mods from "./lib/Mods.svelte";
   import Plugins from "./lib/Plugins.svelte";
@@ -14,12 +15,20 @@
   onMount(async () => {
     await loadAll();
     await initBuilder();
-    // Preview states: #signed-out shows Builder before sign-in, #new an empty chat.
+    if (inApp) return;
+    // Browser preview states: #signed-out shows Builder before sign-in, #new an empty chat.
     const h = location.hash;
     if (h === "#signed-out") builder.account = null;
-    else if (!builder.account) builder.account = { type: "chatgpt", email: "you@example.com", planType: "plus" };
-    if (h !== "#new") await openThread(builder.threads[0].id);
+    if (h !== "#new" && builder.threads.length) await openThread(builder.threads[0].id);
   });
+
+  // The app's webview doesn't open new windows; web links go to the browser.
+  function onclick(e) {
+    const a = e.target.closest?.("a[href^='https://']");
+    if (!a || !inApp) return;
+    e.preventDefault();
+    openUrl(a.href);
+  }
 
   const tabs = [
     ["mods", "Mods"],
@@ -42,6 +51,8 @@
   }
 </script>
 
+<svelte:window {onclick} />
+
 <div class="shell" class:with-builder={app.builderOpen} style:--builder-w="{width}px">
   <TopBar />
 
@@ -51,8 +62,23 @@
         <button role="tab" class="tab" class:on={app.tab === id} aria-selected={app.tab === id} onclick={() => (app.tab = id)}>{label}</button>
       {/each}
     </div>
+    {#if app.error}
+      <div class="error" role="alert">
+        <span>{app.error}</span>
+        <button class="btn small quiet" onclick={() => (app.error = null)}>Dismiss</button>
+      </div>
+    {/if}
     <div class="view">
-      {#if app.tab === "mods"}<Mods />
+      {#if pack.loaded && !pack.path && app.tab !== "setup"}
+        <div class="empty">
+          <h2>No pack open</h2>
+          <p class="weak">A pack is a recipe file: the list of mods, in order, with why each one is there.</p>
+          <div class="row">
+            <button class="btn primary" onclick={openRecipe}>Open a recipe file…</button>
+            <button class="btn" onclick={newPack}>New pack</button>
+          </div>
+        </div>
+      {:else if app.tab === "mods"}<Mods />
       {:else if app.tab === "plugins"}<Plugins />
       {:else if app.tab === "downloads"}<Downloads />
       {:else}<Setup />{/if}
@@ -98,6 +124,14 @@
   .tab.on { color: var(--strong); }
   .tab.on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; background: var(--amber); }
   .view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .error {
+    display: flex; align-items: flex-start; gap: 12px; margin: 10px 12px 0; padding: 8px 10px 8px 12px;
+    border: 1px solid var(--error); border-radius: 6px; background: var(--side); color: var(--strong); white-space: pre-wrap;
+  }
+  .error span { flex: 1; }
+  .empty { margin: 12vh auto 0; max-width: 46ch; text-align: center; }
+  .empty h2 { margin: 0 0 6px; font: 600 22px var(--cond); color: var(--strong); }
+  .empty .row { display: flex; gap: 8px; justify-content: center; margin-top: 16px; }
 
   @media (max-width: 1100px) {
     .shell.with-builder { grid-template-columns: minmax(0, 1fr); grid-template-areas: "top" "work" "status"; }

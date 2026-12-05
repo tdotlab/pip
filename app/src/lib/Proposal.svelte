@@ -28,7 +28,11 @@
 <div class="card" class:pending={a.state === "pending"}>
   <div class="head">
     <span class="title">Changes to {pack.name}</span>
-    <span class="weak">{parts}{size ? `, ${bytes(size)} to download` : ""}</span>
+    {#if p.error}
+      <span class="bad">{p.error}</span>
+    {:else}
+      <span class="weak">{parts || "Only notes or wording changed"}{size ? `, ${bytes(size)} to download` : ""}</span>
+    {/if}
   </div>
   <ul>
     {#each p.adds as x}
@@ -47,10 +51,13 @@
     {/each}
   </ul>
   <div class="foot">
-    {#if a.state === "pending"}
+    {#if a.state === "pending" && p.error}
+      <button class="btn small primary" onclick={() => decide(turn, false)}>Discard</button>
+      <span class="weak hint">Discarding puts the recipe back as it was. Or ask Builder to fix it.</span>
+    {:else if a.state === "pending"}
       <button class="btn small primary" onclick={() => decide(turn, true)}>Accept changes</button>
       <button class="btn small" onclick={() => decide(turn, false)}>Discard</button>
-      <span class="weak hint">Accepting edits the pack. Nothing downloads yet.</span>
+      <span class="weak hint">Accepting keeps the edit to the pack. Nothing downloads yet.</span>
     {:else if a.state === "accepted"}
       <span class="ok">Accepted.</span>
       {#if waiting}<span class="weak">Press Install at the top when you're ready.</span>{/if}
@@ -76,4 +83,5 @@
   .foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px 10px; border-top: 1px solid var(--line-soft); font-size: 13px; }
   .hint { font-size: 12.5px; }
   .ok { color: var(--ok); }
+  .bad { color: var(--amber); }
 </style>

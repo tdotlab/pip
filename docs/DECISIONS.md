@@ -90,7 +90,20 @@ so Builder costs them nothing extra, and app-server already streams reasoning,
 commands and file edits as typed items with approval requests. Pip names Codex
 in sign-in and Setup and otherwise presents Builder as part of the app.
 
-**Builder changes a pack only through an approved recipe edit.** Its changes
-arrive as a fileChange approval on the recipe and are shown as a modlist diff
-plus marked rows. Accepting edits the recipe; installing stays a separate,
-explicit step. Builder cannot install, delete or launch anything.
+**Builder changes a pack only through a proposal.** Builder edits the recipe
+file itself, inside Codex's workspace-write sandbox, with `approvalPolicy:
+never`. Pip snapshots the recipe before each turn and shows the difference
+afterwards as a modlist diff plus marked rows; Discard writes the snapshot back.
+The mock first modelled Codex's own fileChange approvals, but those arrive per
+command and per patch, not per change to the pack. A snapshot is simpler and
+catches edits made any way (patch, script, `pipnv`). Installing stays a
+separate, explicit step, and the instructions tell Builder never to run
+`apply`, `install` or launch anything. The snapshot is held in memory only: if
+Pip closes while a proposal waits, the edit stays as if accepted.
+
+**The Rust side of Builder is a pipe.** `codex.rs` spawns app-server and
+forwards lines; the JavaScript client owns ids, the handshake and every message
+type. The protocol is still moving (the app-server schema is experimental), and
+changing a JS module is cheaper than rebuilding the shell. Rust keeps only what
+needs the disk: finding Codex and pipnv, the recipe snapshot and diff, opening
+links.

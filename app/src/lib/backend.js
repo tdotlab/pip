@@ -1,82 +1,206 @@
-// Everything the window asks of Pip goes through here. Today it is a mock
-// built from a real test run; later each function becomes a Tauri command
-// that calls pip-core (or `pipnv --json`) and returns the same shapes.
+// Everything the window asks of Pip goes through here. Inside the app each
+// function is a Tauri command over pip-core (app/src-tauri/src/pack.rs). In a
+// plain browser (`npm run dev`) the same functions return mock data in the
+// same shapes, built from a real test run.
 
-import pack from "./mock/pack.json";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import mockPack from "./mock/pack.json";
+import mockPlugins from "./mock/plugins.json";
+import { proposalVisuals } from "./mock/proposal.js";
+
+export const inApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let mock = structuredClone(mockPack);
 
 export async function listPacks() {
+  if (inApp) return invoke("packs");
   return [
-    { id: "vnv-utilities", name: pack.name, mods: pack.mods.length, current: true },
-    { id: "lean-vanilla", name: "Lean Vanilla+", mods: 31, current: false },
+    { path: "C:\\Packs\\VNV Utilities.toml", name: mock.name, mods: mock.mods.length, current: true, installed: true, error: null },
+    { path: "C:\\Packs\\Lean Vanilla+.toml", name: "Lean Vanilla+", mods: 31, current: false, installed: false, error: null },
   ];
 }
 
+/** The open pack, or null when none is open yet. */
 export async function loadPack() {
+  if (inApp) return invoke("load_pack");
   await wait(60);
-  return structuredClone(pack);
+  return structuredClone(mock);
 }
 
+export async function selectPack(path) {
+  if (inApp) return invoke("select_pack", { path });
+  return structuredClone(mock);
+}
+
+/** Pick a recipe with the system file dialog. Null when cancelled. */
+export async function openRecipe() {
+  if (inApp) return invoke("open_recipe");
+  return null;
+}
+
+export async function newPack() {
+  if (inApp) return invoke("new_pack");
+  return { name: "New pack", description: null, path: "C:\\Packs\\New pack.toml", planned: false, installedPack: null, mods: [] };
+}
+
+/** { setup: { game, mo2 } | null, instances: [[name, folder]], error } */
 export async function setup() {
+  if (inApp) return invoke("setup");
   return {
-    game: {
-      store: "Steam",
-      path: "C:\\Games\\Steam\\steamapps\\common\\Fallout New Vegas",
-      patched4gb: true,
-      xnvse: "6.4.9",
-      dlc: 9,
+    setup: {
+      game: {
+        path: "C:\\Games\\Steam\\steamapps\\common\\Fallout New Vegas",
+        store: "Steam",
+        patched4gb: true,
+        xnvse: "6.4.9",
+        dlc: 9,
+        dlcTotal: 9,
+      },
+      mo2: {
+        instance: "PipTest",
+        path: "C:\\Users\\you\\AppData\\Local\\ModOrganizer\\PipTest",
+        version: "2.5.2",
+        profile: "Default",
+        profiles: ["Default"],
+        running: false,
+        profileSaves: true,
+        exe: "C:\\Modding\\MO2\\ModOrganizer.exe",
+      },
     },
-    mo2: {
-      instance: "PipTest",
-      version: "2.5.2",
-      profile: "Default",
-      path: "%LOCALAPPDATA%\\ModOrganizer\\PipTest",
-      running: false,
-      profileSaves: true,
-    },
-    nexus: { connected: true, via: "MO2", premium: true },
-    codex: { version: "0.174.0" },
+    instances: [["PipTest", "C:\\Users\\you\\AppData\\Local\\ModOrganizer\\PipTest"]],
+    error: null,
   };
 }
 
-// The load order and its check, as `pipnv check --json` reports them.
+export async function chooseInstance(instance) {
+  if (inApp) return invoke("choose_instance", { instance });
+  return setup();
+}
+
+/** { connected, via: "MO2" | "file" | "env", name, premium, error }. Asks Nexus. */
+export async function nexus() {
+  if (inApp) return invoke("nexus");
+  return { connected: true, via: "MO2", name: "you", premium: true, error: null };
+}
+
+/** The load order and its check: { profile, plugins: [{ name, from, masters, active, master }], problems, warnings }. */
 export async function plugins() {
-  const rows = [
-    ["FalloutNV.esm", "Base game", []],
-    ["Interior Lighting Overhaul - Core.esm", "Interior Lighting Overhaul", ["FalloutNV.esm"]],
-    ["Interior Lighting Overhaul - L38PS.esm", "Interior Lighting Overhaul", ["FalloutNV.esm"]],
-    ["DeadMoney.esm", "Base game", ["FalloutNV.esm"]],
-    ["HonestHearts.esm", "Base game", ["FalloutNV.esm"]],
-    ["OldWorldBlues.esm", "Base game", ["FalloutNV.esm"]],
-    ["LonesomeRoad.esm", "Base game", ["FalloutNV.esm"]],
-    ["GunRunnersArsenal.esm", "Base game", ["FalloutNV.esm"]],
-    ["ClassicPack.esm", "Base game", ["FalloutNV.esm"]],
-    ["MercenaryPack.esm", "Base game", ["FalloutNV.esm"]],
-    ["TribalPack.esm", "Base game", ["FalloutNV.esm"]],
-    ["CaravanPack.esm", "Base game", ["FalloutNV.esm"]],
-    ["Strip Lights Region Fix.esm", "Strip Lights Region Fix", ["FalloutNV.esm"]],
-    ["fixy crap ue.esp", "Skinned Mesh Improvement Mod", ["FalloutNV.esm"]],
-    ["d20Fixes.esm", "Supplementary Fixes and Tweaks", ["FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm"]],
-    ["Unofficial Patch NVSE Plus.esp", "Unofficial Patch NVSE Plus", ["FalloutNV.esm"]],
-    ["NVMIM.esp", "NVMIM", ["FalloutNV.esm"]],
-    ["YUP - Base Game + All DLC.esm", "YUP", ["FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm"]],
-    ["NVMIM - YUP Patch.esp", "NVMIM YUP Patch", ["FalloutNV.esm", "NVMIM.esp", "YUP - Base Game + All DLC.esm"]],
-    ["JustAssortedMods.esp", "JAM - Just Assorted Mods", ["FalloutNV.esm"]],
-    ["The Mod Configuration Menu.esp", "The Mod Configuration Menu", ["FalloutNV.esm"]],
-    ["Interior Lighting Overhaul - Ultimate Edition.esp", "Interior Lighting Overhaul", ["FalloutNV.esm", "Interior Lighting Overhaul - Core.esm", "Interior Lighting Overhaul - L38PS.esm"]],
-    ["WMIMNV.esp", "Weapon Mesh Improvement Mod", ["FalloutNV.esm"]],
-  ];
-  return {
-    checkedAt: Date.now() - 2 * 60 * 1000,
-    problems: [],
-    plugins: rows.map(([name, mod, masters], i) => ({
-      index: i,
-      name,
-      mod,
-      masters,
-      active: true,
-      kind: name.endsWith(".esm") ? "master" : "plugin",
-    })),
-  };
+  if (inApp) return invoke("plugins");
+  await wait(300);
+  return structuredClone(mockPlugins);
+}
+
+export async function setEnabled(name, enabled) {
+  if (inApp) return invoke("set_enabled", { name, enabled });
+  const m = mock.mods.find((x) => x.name === name);
+  m.enabled = enabled;
+  if (m.target === "manual") m.status = enabled ? "todo" : "disabled";
+  else if (!enabled) m.status = "disabled";
+  else if (m.status === "disabled") m.status = "installed";
+  return structuredClone(mock);
+}
+
+export async function markStep(name, done) {
+  if (inApp) return invoke("mark_step", { name, done });
+  mock.mods.find((x) => x.name === name).status = done ? "done" : "todo";
+  return structuredClone(mock);
+}
+
+/**
+ * Plan if the recipe changed, then download and install. `onProgress` gets
+ * { phase: "plan" | "download" | "install", current, done, total }.
+ * Resolves to { report, pack }.
+ */
+export async function install(onProgress) {
+  if (inApp) {
+    const stop = await listen("install-progress", (e) => onProgress(e.payload));
+    try {
+      return await invoke("install");
+    } finally {
+      stop();
+    }
+  }
+  const list = mock.mods.filter((m) => m.enabled && (m.status === "new" || m.status === "update"));
+  const total = list.reduce((n, m) => n + m.files.reduce((s, f) => s + (f.size || 0), 0), 0);
+  let done = 0;
+  for (const m of list) {
+    const size = m.files.reduce((s, f) => s + (f.size || 0), 0);
+    for (let i = 0; i < 24; i++) {
+      await wait(70);
+      done += size / 24;
+      onProgress({ phase: "download", current: m.name, done, total });
+    }
+    onProgress({ phase: "install", current: m.name, done, total });
+    m.status = "installed";
+    m.files.forEach((f) => (f.downloaded = true));
+  }
+  return { report: { installed: list.map((m) => m.name) }, pack: structuredClone(mock) };
+}
+
+/** Start New Vegas through Mod Organizer 2. */
+export async function play() {
+  if (inApp) return invoke("play");
+}
+
+export async function openPath(path) {
+  if (inApp && path) return invoke("open_path", { path });
+}
+
+/** { downloads, mods, pack } folders, any of them null. */
+export async function folders() {
+  if (inApp) return invoke("folders");
+  return { downloads: null, mods: null, pack: null };
+}
+
+/** Open an https page in the default browser. */
+export async function openUrl(url) {
+  if (inApp) return invoke("open_url", { url });
+  window.open(url, "_blank", "noreferrer");
+}
+
+// --- Builder's edits ---------------------------------------------------------
+// Builder changes the list by editing the recipe. The shell keeps the recipe
+// as it was before the turn, and after it reports the difference as a
+// proposal: { threadId, adds: [{ after, mod }], removes, changes: [{ name, what }], error }.
+
+let mockProposal = { threadId: "thr_visuals", ...proposalVisuals, error: null };
+
+/** Where Builder works and what it is told: { cwd, instructions }. */
+export async function codexContext() {
+  if (inApp) return invoke("codex_context");
+  return { cwd: "C:\\Packs", instructions: "" };
+}
+
+/** Before a Builder turn: remember the recipe as it is. */
+export async function proposalBegin(threadId) {
+  if (inApp) return invoke("proposal_begin", { threadId });
+}
+
+/** After a Builder turn: what it changed, or null. */
+export async function proposalCheck() {
+  if (inApp) return invoke("proposal_check");
+  return structuredClone(mockProposal);
+}
+
+/** Keep Builder's edit. Resolves to the pack as it now is. */
+export async function proposalAccept() {
+  if (inApp) return invoke("proposal_accept");
+  if (mockProposal) {
+    for (const a of mockProposal.adds) {
+      const at = a.after == null ? -1 : mock.mods.findIndex((m) => m.name === a.after);
+      mock.mods.splice(at + 1, 0, structuredClone(a.mod));
+    }
+    mock.mods = mock.mods.filter((m) => !mockProposal.removes.includes(m.name));
+  }
+  mockProposal = null;
+  return structuredClone(mock);
+}
+
+/** Put the recipe back as it was before Builder's turn. */
+export async function proposalDiscard() {
+  if (inApp) return invoke("proposal_discard");
+  mockProposal = null;
+  return structuredClone(mock);
 }

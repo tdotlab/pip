@@ -27,6 +27,12 @@
     <Proposal {turn} />
   {/if}
 
+  {#if turn.error?.message}
+    <p class="stopped">{turn.error.message}</p>
+  {:else if turn.status === "failed"}
+    <p class="stopped">Codex couldn't finish this turn.</p>
+  {/if}
+
   {#if turn.status === "interrupted"}
     <p class="stopped">Stopped.</p>
   {/if}

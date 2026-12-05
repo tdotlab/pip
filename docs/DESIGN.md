@@ -49,13 +49,15 @@ Builder runs on Codex (`codex app-server`). Codex is named where it matters
 (sign-in, Setup) and nowhere else; the panel is part of the app, not a pasted
 chat window.
 
-- Sign-in is ChatGPT through the browser, with an API key as the fallback.
+- Sign-in is ChatGPT through the browser. There is no API-key path in the app.
 - Model and reasoning effort sit in the composer, with the 5-hour limit meter.
 - Tool use is one collapsible "Worked for Xs" box per turn: commands, web
   searches and edits, with output on click.
 - Builder edits the pack only through a proposal ("Changes to <pack>"): a
   modlist diff the person accepts or discards. Accepting edits the recipe;
-  nothing downloads until Install.
+  nothing downloads until Install. While a proposal waits, the mod list,
+  manual steps and Install are locked ("Accept or discard Builder's changes
+  first").
 
 ## Copy
 

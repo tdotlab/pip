@@ -206,13 +206,26 @@ impl Instance {
     }
 }
 
+/// A command that opens no console window when called from a GUI program.
+pub fn quiet_command(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 /// True when ModOrganizer.exe is running. MO2 rewrites profile files on
 /// exit, so writing them while it runs loses the changes.
 pub fn mo2_running() -> bool {
     if !cfg!(windows) {
         return false;
     }
-    std::process::Command::new("tasklist")
+    quiet_command("tasklist")
         .args(["/FI", "IMAGENAME eq ModOrganizer.exe", "/NH"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("modorganizer.exe"))

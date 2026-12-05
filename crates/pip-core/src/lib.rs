@@ -15,6 +15,7 @@ pub mod nexus;
 pub mod paths;
 pub mod plugins;
 pub mod recipe;
+pub mod view;
 
 /// Nexus game domain for Fallout: New Vegas.
 pub const GAME_DOMAIN: &str = "newvegas";

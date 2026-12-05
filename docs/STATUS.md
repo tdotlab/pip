@@ -4,6 +4,7 @@ Groundwork, live runs against Nexus, applies into real MO2 2.5.2 instances, a
 first round with real FOMOD installers, and launches: New Vegas started a new
 game from a Pip-built instance, passed the VNV utility checker and saved, and a
 larger list with the guide's bug fixes and an MCM mod played into Goodsprings.
+The desktop app is wired to both pip-core and Codex.
 
 ## Verified
 
@@ -131,11 +132,42 @@ larger list with the guide's bug fixes and an MCM mod played into Goodsprings.
 
 ## Desktop app
 
-Front end only, on mock data built from a real test run: mod list, plugins,
-downloads, setup, and Builder (sign-in, model and effort, streamed turns with
-tool use, proposals, install progress). Checked in a browser and built as a
-Tauri exe. Nothing is wired: no pip-core commands, no Codex process, no real
-install or launch.
+Wired to `pip-core` and to Codex app-server. The browser build still runs on
+the mocks in `app/src/lib/mock/`.
+
+Verified, 2026-12-05, in the debug exe against the PipTest instance with the
+content list, driven over the WebView2 debug port:
+
+- The pack, plugins, downloads and setup tabs show the real instance. The
+  Plugins tab flagged Interior Lighting Overhaul's Core.esm loading above its
+  DLC masters after MO2 had run (cause unknown); Pip's next apply put it back.
+- Turning a mod off writes one line to the recipe (comments and layout kept);
+  Apply re-planned the stale lock against Nexus (about 30 s), disabled the mod
+  in MO2 and the check passed. Turning it back on and applying again left the
+  recipe byte-identical and the lock different only in its timestamp.
+- Builder: codex-cli 0.167 started from the Codex app's install, ChatGPT login
+  read, real models, effort levels and rate limits shown, earlier threads
+  listed and resumed. A read-only turn streamed reasoning, commands and the
+  reply. An edit turn changed one mod's `why`; the proposal showed "1 mod
+  changed", the mod list, manual steps and Install locked, and Discard put the
+  recipe back byte-identical.
+
+Found: Builder cannot use `pipnv` for anything that needs the user's data. In
+Codex's Windows sandbox (elevated mode) `pipnv check` finds no MO2 instance,
+even with `--instance` pointing at it, and `pipnv auth status` finds no Nexus
+login: the sandbox account cannot read the user's AppData or Credential
+Manager. So Builder cannot search Nexus or read the instance today, which is
+most of its job. Options are in Next.
+
+Not checked:
+
+- Play (MO2 `-i <instance> run`) from the app.
+- Sign-in and sign-out from the app (the account was already signed in).
+- Accepting a proposal that adds or removes mods (only a changed `why` was
+  tried), and a proposal left waiting when the app closes (the snapshot is in
+  memory, so the edit stays).
+- What Codex's Windows sandbox actually blocks beyond the two reads above.
+- The release build (`npx tauri build`) since the wiring.
 
 ## Next
 
@@ -150,6 +182,12 @@ install or launch.
 - Register Pip as a Nexus application, and later its own Nexus login (OAuth),
   before Pip is shared beyond private testing (see DECISIONS).
 - Check the VNV example against the current guide (order, files, new entries).
-- Desktop app: Tauri commands over `pip-core`, then `codex app-server` behind
-  Builder (login, models, turns, approvals as recipe edits).
-- Later: an installer, an MCP server over `pip-core`.
+- Builder needs Nexus and the instance from inside the sandbox. Likely fix: a
+  read-only `pipnv mcp` server (search, mod, fomod, check) passed to the thread
+  as an MCP server, if Codex runs MCP servers outside the sandbox as the user
+  (unverified). Running Builder with `danger-full-access` would work but drops
+  the sandbox; putting the Nexus key in its environment could leak it into
+  transcripts.
+- Desktop app: re-planning after a single toggle costs a Nexus round trip;
+  reuse the lock for mods whose entries did not change.
+- Later: an installer.

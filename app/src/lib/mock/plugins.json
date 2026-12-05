@@ -1,0 +1,226 @@
+{
+ "profile": "Default",
+ "plugins": [
+  {
+   "name": "FalloutNV.esm",
+   "from": "Game",
+   "masters": [],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "DeadMoney.esm",
+   "from": "Game",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "HonestHearts.esm",
+   "from": "Game",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "OldWorldBlues.esm",
+   "from": "Game",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "LonesomeRoad.esm",
+   "from": "Game",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "GunRunnersArsenal.esm",
+   "from": "Game",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "ClassicPack.esm",
+   "from": "Game",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "MercenaryPack.esm",
+   "from": "Game",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "TribalPack.esm",
+   "from": "Game",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "CaravanPack.esm",
+   "from": "Game",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "Interior Lighting Overhaul - Core.esm",
+   "from": "Interior Lighting Overhaul",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "Interior Lighting Overhaul - L38PS.esm",
+   "from": "Interior Lighting Overhaul",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "Strip Lights Region Fix.esm",
+   "from": "Strip Lights Region Fix",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "d20Fixes.esm",
+   "from": "Supplementary Fixes and Tweaks",
+   "masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "YUP - Base Game + All DLC.esm",
+   "from": "YUP",
+   "masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm"
+   ],
+   "active": true,
+   "master": true
+  },
+  {
+   "name": "fixy crap ue.esp",
+   "from": "Skinned Mesh Improvement Mod",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": false
+  },
+  {
+   "name": "Unofficial Patch NVSE Plus.esp",
+   "from": "Unofficial Patch NVSE Plus",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": false
+  },
+  {
+   "name": "NVMIM.esp",
+   "from": "NVMIM",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": false
+  },
+  {
+   "name": "NVMIM - YUP Patch.esp",
+   "from": "NVMIM YUP Patch",
+   "masters": [
+    "FalloutNV.esm",
+    "NVMIM.esp",
+    "YUP - Base Game + All DLC.esm"
+   ],
+   "active": true,
+   "master": false
+  },
+  {
+   "name": "JustAssortedMods.esp",
+   "from": "JAM - Just Assorted Mods",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": false
+  },
+  {
+   "name": "The Mod Configuration Menu.esp",
+   "from": "The Mod Configuration Menu",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": false
+  },
+  {
+   "name": "Interior Lighting Overhaul - Ultimate Edition.esp",
+   "from": "Interior Lighting Overhaul",
+   "masters": [
+    "FalloutNV.esm",
+    "Interior Lighting Overhaul - Core.esm",
+    "Interior Lighting Overhaul - L38PS.esm"
+   ],
+   "active": true,
+   "master": false
+  },
+  {
+   "name": "WMIMNV.esp",
+   "from": "Weapon Mesh Improvement Mod",
+   "masters": [
+    "FalloutNV.esm"
+   ],
+   "active": true,
+   "master": false
+  }
+ ],
+ "problems": [],
+ "warnings": []
+}

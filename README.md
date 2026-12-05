@@ -67,10 +67,12 @@ staging and backups live in `<instance>/pip/`.
 
 ## Desktop app (preview)
 
-`app/` is a Tauri 2 + Svelte 5 desktop front end: an MO2-style mod list with
-Builder, an assistant that runs on Codex and drafts changes to the pack. It runs
-on mock data today; nothing in it touches MO2 yet. Design notes are in
-`docs/DESIGN.md`.
+`app/` is a Tauri 2 + Svelte 5 desktop app: an MO2-style mod list over
+`pip-core` (install, turn mods on and off, play through MO2) with Builder, an
+assistant that runs on Codex and drafts changes to the pack for you to accept or
+discard. Builder needs Codex installed (the Codex app or CLI) and a ChatGPT
+sign-in. In a browser the front end runs on mock data. Design notes are in
+`docs/DESIGN.md`; what has been checked is in `docs/STATUS.md`.
 
 ```powershell
 cd app
