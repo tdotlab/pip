@@ -30,8 +30,14 @@ The binary is `target/release/pipnv.exe`, a single file.
 
 ## Use
 
+Nexus login: if Mod Organizer 2 is connected to Nexus (Settings > Nexus >
+Connect to Nexus), Pip uses that login and there is nothing to set up. Otherwise
+`pipnv auth set` stores a key from https://www.nexusmods.com/settings/api-keys
+in `%APPDATA%\pip\nexus.key`. `NEXUS_API_KEY` overrides both. Downloads through
+the API need Nexus Premium.
+
 ```powershell
-pipnv auth set                      # paste your Nexus API key (stored in %APPDATA%\pip\nexus.key)
+pipnv auth status                   # which Nexus login Pip found, and whether it is Premium
 pipnv instance                      # which MO2 instance and profile Pip will use
 pipnv search "tick fix"             # find mods
 pipnv mod 66537                     # check a mod and its files before using it

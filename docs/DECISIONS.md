@@ -27,6 +27,23 @@ the recipe are disabled, not deleted.
 in recipe order, move only what must move for masters. A recipe's order is the
 author's intent.
 
+**Pip writes MO2's files; it does not drive MO2.** MO2 has no command line
+for installing, and its plugin API (`installMod`) opens the same install dialogs
+and FOMOD wizard a person clicks through, so recipe choices could not reach it.
+Pip works like Wabbajack: MO2 closed, Pip builds the mods and profile files,
+MO2 reads them on the next start. An MO2 plugin may come later for status or
+convenience, not as the installer.
+
+**Borrow MO2's Nexus login, not its OAuth tokens.** Released MO2 (2.5.x) keeps
+the user's API key in Windows Credential Manager; Pip reads it when no key of
+its own is set, so a person who connected MO2 to Nexus has nothing to set up.
+MO2's development branch moves to OAuth tokens. Pip does not use those:
+refreshing them would act as MO2 and could log MO2 out. With only tokens, Pip
+asks for `pipnv auth set`. Proper fix later: Pip's own Nexus SSO/OAuth login.
+
+**Pip refuses non-New Vegas instances, even with `--force`.** A wrong
+`--instance` must not put New Vegas files, or xNVSE, into another game.
+
 **Downloads only through the user's own Nexus account.** No scraping, no
 mirroring. Pip identifies itself with `Application-Name: Pip`. Before Pip is
 shared beyond T and his friend it should be registered with Nexus as an

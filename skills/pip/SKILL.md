@@ -26,9 +26,10 @@ Nexus ID you looked up this session and a one-line `why` they can read.
 
 ## Workflow
 
-1. **Check the setup.** `pipnv auth status` (needs Nexus Premium for downloads;
-   if no key, the person runs `pipnv auth set` and pastes it themselves, never
-   paste or echo a key). `pipnv instance` to find their MO2 instance; if several,
+1. **Check the setup.** `pipnv auth status` (needs Nexus Premium for downloads).
+   Pip uses MO2's own Nexus login when MO2 is connected; if it finds none, the
+   person clicks Connect to Nexus in MO2's settings, or runs `pipnv auth set`
+   and pastes a key themselves. Never paste or echo a key. `pipnv instance` to find their MO2 instance; if several,
    ask which and pass `--instance` or set `PIP_MO2_INSTANCE`.
 2. **Interview briefly.** What they want (vanilla-plus fixes, visuals, gameplay
    overhaul, a specific mod they saw), what their PC can take, whether they have

@@ -307,6 +307,15 @@ fn update_plugins(
 }
 
 pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, log: &dyn Fn(&str)) -> Result<Report> {
+    // No override: New Vegas files (and xNVSE in the game folder) never
+    // belong in another game's instance.
+    if !inst.is_new_vegas() {
+        bail!(
+            "{} is a {} instance, not New Vegas; Pip only installs into New Vegas (or TTW) instances",
+            inst.base_dir.display(),
+            inst.game_name.as_deref().unwrap_or("unknown-game")
+        );
+    }
     if !opts.force && !opts.dry_run && !cfg!(test) && mo2::mo2_running() {
         bail!("Mod Organizer 2 is running; close it first (it rewrites profile files on exit)");
     }
@@ -329,6 +338,12 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
                 steps: m.steps.clone().unwrap_or_default(),
                 link: m.nexus_mod.map(nexus_link),
             });
+            continue;
+        }
+        // A game-folder mod has no MO2 switch, so disabled means not placed.
+        // Files from an earlier enabled run stay (removal is not built yet).
+        if m.target == Target::GameRoot && !m.enabled {
+            report.notes.push(format!("{} is disabled in the recipe; nothing put in the game folder", m.name));
             continue;
         }
         let rec = state.mods.get(&key);
@@ -683,5 +698,42 @@ mod tests {
             apply(&lock, &inst, &r, &Options { partial: true, force: true, ..Default::default() }, &|_| {}).unwrap();
         assert!(rep.notes.iter().any(|n| n.contains("moved to")));
         assert!(inst.mods_dir.join("User Mod/x.esp").is_file());
+    }
+
+    #[test]
+    fn disabled_game_root_mod_touches_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("nvse.zip");
+        make_zip(&a, &[("nvse_loader.exe", b"loader")]);
+        let mut r = FakeRemote::default();
+        r.add(3, "xNVSE", vec![(31, "xNVSE", "nvse.zip", Some(a))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(
+            &recipe,
+            "[pack]\nname = \"P\"\n[[mod]]\nname = \"xNVSE\"\nnexus = 3\ntarget = \"game-root\"\nenabled = false\nwhy = \"x\"\n",
+        )
+        .unwrap();
+        let (lock, _) = plan(&recipe, &r).unwrap();
+        let rep = apply(&lock, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        assert!(rep.installed.is_empty() && rep.notes.iter().any(|n| n.contains("disabled")), "{rep:?}");
+        assert!(r.fetched.borrow().is_empty());
+        assert!(!inst.game_path.clone().unwrap().join("nvse_loader.exe").exists());
+    }
+
+    #[test]
+    fn refuses_other_games_even_with_force() {
+        let t = tempfile::tempdir().unwrap();
+        let mut inst = instance(t.path());
+        inst.game_name = Some("Skyrim Special Edition".into());
+        let a = t.path().join("m.zip");
+        make_zip(&a, &[("x.esp", &plugin_bytes(false, &["FalloutNV.esm"]))]);
+        let lock = single_archive_lock(&a, "Some Mod", BTreeMap::new(), None).unwrap();
+        for force in [false, true] {
+            let opts = Options { partial: true, force, ..Default::default() };
+            let err = apply(&lock, &inst, &FakeRemote::default(), &opts, &|_| {}).unwrap_err().to_string();
+            assert!(err.contains("not New Vegas"), "{err}");
+        }
+        assert!(!inst.mods_dir.join("Some Mod").exists());
     }
 }

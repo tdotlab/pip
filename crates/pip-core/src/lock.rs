@@ -290,6 +290,7 @@ pub(crate) mod tests {
                     name: fname.into(),
                     version: Some("1.0".into()),
                     category_name: Some("MAIN".into()),
+                    category_id: Some(1),
                     is_primary: false,
                     size_in_bytes: size,
                     size_kb: None,

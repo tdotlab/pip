@@ -62,8 +62,12 @@ pub struct NexusFile {
     pub name: String,
     #[serde(default)]
     pub version: Option<String>,
+    /// Nexus sends this null for some old files; `category()` falls back to
+    /// `category_id` then.
     #[serde(default)]
     pub category_name: Option<String>,
+    #[serde(default)]
+    pub category_id: Option<u32>,
     #[serde(default)]
     pub is_primary: bool,
     #[serde(default)]
@@ -82,17 +86,34 @@ impl NexusFile {
         self.size_in_bytes.or(self.size_kb.map(|k| k * 1024))
     }
 
+    /// Upper-case category: the name if Nexus sent one, else mapped from the
+    /// numeric id (1 MAIN, 2 UPDATE, 3 OPTIONAL, 4 OLD_VERSION, 5
+    /// MISCELLANEOUS, 6 DELETED, 7 ARCHIVED), else "UNKNOWN".
+    pub fn category(&self) -> String {
+        if let Some(name) = self.category_name.as_deref().filter(|n| !n.is_empty()) {
+            return name.to_ascii_uppercase();
+        }
+        match self.category_id {
+            Some(1) => "MAIN",
+            Some(2) => "UPDATE",
+            Some(3) => "OPTIONAL",
+            Some(4) => "OLD_VERSION",
+            Some(5) => "MISCELLANEOUS",
+            Some(6) => "DELETED",
+            Some(7) => "ARCHIVED",
+            _ => "UNKNOWN",
+        }
+        .to_string()
+    }
+
     /// MAIN, UPDATE, OPTIONAL, MISCELLANEOUS are current; OLD_VERSION,
-    /// ARCHIVED and DELETED are not.
+    /// ARCHIVED, DELETED and files Nexus gives no category are not.
     pub fn is_current(&self) -> bool {
-        !matches!(
-            self.category_name.as_deref().map(str::to_ascii_uppercase).as_deref(),
-            Some("OLD_VERSION") | Some("ARCHIVED") | Some("DELETED") | Some("REMOVED")
-        )
+        matches!(self.category().as_str(), "MAIN" | "UPDATE" | "OPTIONAL" | "MISCELLANEOUS")
     }
 
     pub fn is_main(&self) -> bool {
-        self.category_name.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("MAIN"))
+        self.category() == "MAIN"
     }
 }
 
@@ -372,15 +393,7 @@ pub fn select_files(files: &[NexusFile], sels: &[FileSel]) -> Result<Vec<NexusFi
 fn list(files: &[&NexusFile]) -> String {
     files
         .iter()
-        .map(|f| {
-            format!(
-                "    #{} {} [{}] v{}",
-                f.file_id,
-                f.name,
-                f.category_name.as_deref().unwrap_or("?"),
-                f.version.as_deref().unwrap_or("?")
-            )
-        })
+        .map(|f| format!("    #{} {} [{}] v{}", f.file_id, f.name, f.category(), f.version.as_deref().unwrap_or("?")))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -407,6 +420,20 @@ mod tests {
     fn exact_name_beats_substring_and_skips_old_versions() {
         let got = select_files(&files(), &[FileSel::Name("jip ln nvse plugin".into())]).unwrap();
         assert_eq!(got[0].file_id, 1);
+    }
+
+    #[test]
+    fn null_category_falls_back_to_id() {
+        let f: NexusFile = serde_json::from_value(serde_json::json!(
+            {"file_id": 9, "name": "x", "file_name": "x.7z", "category_name": null, "category_id": 4}
+        ))
+        .unwrap();
+        assert_eq!(f.category(), "OLD_VERSION");
+        assert!(!f.is_current());
+        let f: NexusFile =
+            serde_json::from_value(serde_json::json!({"file_id": 9, "name": "x", "file_name": "x.7z"})).unwrap();
+        assert_eq!(f.category(), "UNKNOWN");
+        assert!(!f.is_current());
     }
 
     #[test]

@@ -154,5 +154,7 @@ why = "Part of the VNV utilities baseline (stability)."
 [[mod]]
 name = "ML Utilities Checker"
 nexus = 79358
+# The VNV guide's shared page holds several MAIN files; take only this one.
+files = ["ML Utilities Checker"]
 category = "Utilities"
 why = "Warns in game when a required utility is missing or out of date."

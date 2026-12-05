@@ -244,10 +244,7 @@ fn run(cli: Cli) -> Result<i32> {
             out(json, &v, || {
                 format!(
                     "Nexus key from {}: {} ({}), hourly requests left: {}\n",
-                    match &source {
-                        config::KeySource::Env => "NEXUS_API_KEY".to_string(),
-                        config::KeySource::File(p) => p.display().to_string(),
-                    },
+                    source.describe(),
                     user.name,
                     if user.is_premium { "Premium" } else { "not Premium: downloads need Premium" },
                     n.limits().hourly_remaining.map(|x| x.to_string()).unwrap_or("?".into())
@@ -313,7 +310,7 @@ fn run(cli: Cli) -> Result<i32> {
                         "  #{:<8} {} [{}] v{} {}{}\n",
                         f.file_id,
                         f.name,
-                        f.category_name.as_deref().unwrap_or("?"),
+                        f.category(),
                         f.version.as_deref().unwrap_or("?"),
                         f.size_bytes().map(mb).unwrap_or_default(),
                         if f.is_primary { "  (primary)" } else { "" }

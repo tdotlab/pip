@@ -18,7 +18,7 @@ writes MO2 files directly; the skill tells it to go through `pipnv`.
 | `recipe` | TOML schema (`[pack]`, `[[mod]]`), offline validation. Targets: `data` (MO2 mod), `game-root` (next to FalloutNV.exe), `manual` (steps shown to the user). |
 | `lock` | `plan()` resolves a recipe through the `Remote` trait into a `Lock` (exact file IDs, names, sizes). `recipe_hash` makes stale locks detectable. Fingerprints per mod drive idempotent installs. |
 | `nexus` | Nexus API: v1 REST (`apikey` header) for user, mod, files, download links; v2 GraphQL for search. Downloads stream to `.part` and are size-checked. Implements `Remote`. |
-| `config` | API key from `NEXUS_API_KEY` or `%APPDATA%\pip\nexus.key`. |
+| `config` | Nexus API key: `NEXUS_API_KEY`, else `%APPDATA%\pip\nexus.key`, else MO2's stored login (Windows Credential Manager, `ModOrganizer2_APIKEY`, UTF-16). |
 | `archive` | Unpack: zip natively (path-traversal safe), everything else through 7-Zip. |
 | `layout` | Decide what in an extracted archive is the Data root: a FOMOD, a `Data` folder, a single wrapper folder, or files as-is. |
 | `fomod` | Parse `ModuleConfig.xml` (UTF-8/UTF-16), resolve choices (recipe choices, else Required/Recommended defaults), evaluate flag/file dependencies, copy files by priority. |
