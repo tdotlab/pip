@@ -82,8 +82,14 @@ pub struct NexusFile {
 }
 
 impl NexusFile {
+    /// The exact size, when Nexus sent a usable one. Some files report 0.
+    pub fn exact_size(&self) -> Option<u64> {
+        self.size_in_bytes.filter(|&s| s > 0)
+    }
+
+    /// Size for display: exact if known, else the rounded kilobyte figure.
     pub fn size_bytes(&self) -> Option<u64> {
-        self.size_in_bytes.or(self.size_kb.map(|k| k * 1024))
+        self.exact_size().or(self.size_kb.filter(|&k| k > 0).map(|k| k * 1024))
     }
 
     /// Upper-case category: the name if Nexus sent one, else mapped from the
@@ -450,6 +456,17 @@ mod tests {
             serde_json::from_value(serde_json::json!({"file_id": 9, "name": "x", "file_name": "x.7z"})).unwrap();
         assert_eq!(f.category(), "UNKNOWN");
         assert!(!f.is_current());
+    }
+
+    #[test]
+    fn zero_byte_size_counts_as_unknown() {
+        // Seen on a real file: size_in_bytes 0 for a 178 MB archive.
+        let f: NexusFile = serde_json::from_value(
+            serde_json::json!({"file_id": 9, "name": "x", "file_name": "x.7z", "size_in_bytes": 0, "size_kb": 5}),
+        )
+        .unwrap();
+        assert_eq!(f.exact_size(), None);
+        assert_eq!(f.size_bytes(), Some(5 * 1024));
     }
 
     #[test]

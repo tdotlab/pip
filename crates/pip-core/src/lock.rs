@@ -210,7 +210,7 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote) -> Result<Lock
                 display_name: f.name.clone(),
                 file_name: f.file_name.clone(),
                 version: f.version.clone(),
-                size: f.size_in_bytes,
+                size: f.exact_size(),
                 url: None,
                 local: None,
             });
