@@ -1,0 +1,373 @@
+//! Lock files: a recipe resolved against Nexus into exact files.
+//!
+//! `pipnv plan` writes `<recipe>.lock.json`. `pipnv apply` installs only
+//! from a lock, so what gets installed is exactly what was reviewed. A lock
+//! remembers a hash of its recipe; editing the recipe makes the lock stale.
+
+use crate::nexus::{ModInfo, Nexus, NexusFile, select_files};
+use crate::recipe::{ModEntry, Recipe, Target};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// What Pip needs from the outside world. Nexus implements it; tests fake it.
+pub trait Remote {
+    fn mod_info(&self, mod_id: u64) -> Result<ModInfo>;
+    fn mod_files(&self, mod_id: u64) -> Result<Vec<NexusFile>>;
+    /// Download a Nexus file to `dest`. `expected` is an exact byte size.
+    fn fetch_nexus(&self, mod_id: u64, file_id: u64, dest: &Path, expected: Option<u64>) -> Result<u64>;
+    fn fetch_url(&self, url: &str, dest: &Path, expected: Option<u64>) -> Result<u64>;
+}
+
+impl Remote for Nexus {
+    fn mod_info(&self, mod_id: u64) -> Result<ModInfo> {
+        Nexus::mod_info(self, mod_id)
+    }
+    fn mod_files(&self, mod_id: u64) -> Result<Vec<NexusFile>> {
+        Nexus::mod_files(self, mod_id)
+    }
+    fn fetch_nexus(&self, mod_id: u64, file_id: u64, dest: &Path, expected: Option<u64>) -> Result<u64> {
+        let url = self.download_url(mod_id, file_id)?;
+        self.download_to(&url, dest, expected, &mut |_| {})
+    }
+    fn fetch_url(&self, url: &str, dest: &Path, expected: Option<u64>) -> Result<u64> {
+        crate::nexus::download(&crate::nexus::plain_agent(), url, dest, expected, &mut |_| {})
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LockedFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<u64>,
+    /// Name shown on Nexus (or the file name for other sources).
+    pub display_name: String,
+    /// Archive file name as stored in MO2's downloads folder.
+    pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Exact size in bytes, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Absolute path for `archive` sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockedMod {
+    pub name: String,
+    pub target: Target,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nexus_mod: Option<u64>,
+    /// The mod's title on Nexus, to catch a wrong ID at review time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nexus_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub files: Vec<LockedFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdir: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fomod: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl LockedMod {
+    /// Changes whenever anything that affects the installed files changes.
+    pub fn fingerprint(&self) -> String {
+        let v = serde_json::json!({
+            "t": self.target, "f": self.files, "s": self.subdir, "o": self.fomod
+        });
+        format!("{:016x}", fnv1a(v.to_string().as_bytes()))
+    }
+
+    pub fn download_bytes(&self) -> u64 {
+        self.files.iter().filter_map(|f| f.size).sum()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Lock {
+    pub format: u32,
+    pub pack: String,
+    pub recipe_hash: String,
+    pub created: String,
+    pub mods: Vec<LockedMod>,
+}
+
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn recipe_hash(text: &str) -> String {
+    // Normalize line endings so a git checkout does not make locks stale.
+    format!("{:016x}", fnv1a(text.replace("\r\n", "\n").as_bytes()))
+}
+
+pub fn lock_path(recipe: &Path) -> PathBuf {
+    recipe.with_extension("lock.json")
+}
+
+impl Lock {
+    pub fn load(path: &Path) -> Result<Lock> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let lock: Lock = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        if lock.format != 1 {
+            bail!("{} has lock format {}; this Pip understands 1", path.display(), lock.format);
+        }
+        Ok(lock)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = serde_json::to_string_pretty(self)? + "\n";
+        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// True when the recipe at `recipe_path` changed since this lock was made.
+    pub fn is_stale(&self, recipe_path: &Path) -> Result<bool> {
+        let text = std::fs::read_to_string(recipe_path)?;
+        Ok(recipe_hash(&text) != self.recipe_hash)
+    }
+
+    pub fn total_download_bytes(&self) -> u64 {
+        self.mods.iter().map(LockedMod::download_bytes).sum()
+    }
+}
+
+fn url_file_name(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next()?;
+    let last = path.rsplit('/').next()?;
+    if last.is_empty() || !last.contains('.') {
+        return None;
+    }
+    Some(last.to_string())
+}
+
+fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote) -> Result<LockedMod> {
+    let mut lm = LockedMod {
+        name: m.name.clone(),
+        target: m.target,
+        enabled: m.enabled,
+        nexus_mod: m.nexus,
+        nexus_name: None,
+        version: None,
+        author: None,
+        files: Vec::new(),
+        subdir: m.subdir.clone(),
+        fomod: m.fomod.clone(),
+        steps: m.steps.clone(),
+        why: m.why.clone(),
+        warnings: Vec::new(),
+    };
+    if let Some(id) = m.nexus {
+        let info = remote.mod_info(id)?;
+        if !info.available {
+            bail!("Nexus mod {id} is not available (status: {})", info.status.as_deref().unwrap_or("unknown"));
+        }
+        if info.adult_content {
+            lm.warnings.push("flagged as adult content on Nexus".into());
+        }
+        lm.nexus_name = info.name.clone();
+        lm.version = info.version.clone();
+        lm.author = info.author.clone();
+        if m.target == Target::Manual && m.files.is_empty() {
+            return Ok(lm); // A tool or patcher: the user downloads it by hand.
+        }
+        let all = remote.mod_files(id)?;
+        for f in select_files(&all, &m.files)? {
+            lm.files.push(LockedFile {
+                file_id: Some(f.file_id),
+                display_name: f.name.clone(),
+                file_name: f.file_name.clone(),
+                version: f.version.clone(),
+                size: f.size_in_bytes,
+                url: None,
+                local: None,
+            });
+        }
+    } else if let Some(url) = &m.url {
+        let file_name = url_file_name(url)
+            .ok_or_else(|| anyhow!("cannot tell the archive name from {url}; use an `archive` instead"))?;
+        lm.files.push(LockedFile {
+            file_id: None,
+            display_name: file_name.clone(),
+            file_name,
+            version: None,
+            size: None,
+            url: Some(url.clone()),
+            local: None,
+        });
+    } else if let Some(a) = &m.archive {
+        let p = recipe_dir.join(a);
+        let meta = std::fs::metadata(&p).with_context(|| format!("archive {} not found", p.display()))?;
+        let p = p.canonicalize().unwrap_or(p);
+        let file_name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        lm.files.push(LockedFile {
+            file_id: None,
+            display_name: file_name.clone(),
+            file_name,
+            version: None,
+            size: Some(meta.len()),
+            url: None,
+            local: Some(p),
+        });
+    }
+    Ok(lm)
+}
+
+/// Resolve every recipe entry. All problems are collected and reported
+/// together, so one run shows everything that needs fixing.
+pub fn plan(recipe_path: &Path, remote: &dyn Remote) -> Result<(Lock, Vec<String>)> {
+    let text = std::fs::read_to_string(recipe_path).with_context(|| format!("reading {}", recipe_path.display()))?;
+    let recipe: Recipe = toml::from_str(&text).with_context(|| format!("parsing {}", recipe_path.display()))?;
+    let warnings = recipe.validate()?;
+    let dir = recipe_path.parent().unwrap_or(Path::new("."));
+    let mut mods = Vec::new();
+    let mut errors = Vec::new();
+    for m in &recipe.mods {
+        match plan_one(m, dir, remote) {
+            Ok(lm) => mods.push(lm),
+            Err(e) => errors.push(format!("{} ({}): {e:#}", m.name, m.source_label())),
+        }
+    }
+    if !errors.is_empty() {
+        bail!("could not resolve {} mod(s):\n  - {}", errors.len(), errors.join("\n  - "));
+    }
+    let lock = Lock {
+        format: 1,
+        pack: recipe.pack.name.clone(),
+        recipe_hash: recipe_hash(&text),
+        created: crate::paths::timestamp(),
+        mods,
+    };
+    Ok((lock, warnings))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// In-memory Nexus: mods, files, and archives on disk to "download".
+    #[derive(Default)]
+    pub struct FakeRemote {
+        pub infos: HashMap<u64, ModInfo>,
+        pub files: HashMap<u64, Vec<NexusFile>>,
+        pub archives: HashMap<u64, PathBuf>,
+        pub fetched: std::cell::RefCell<Vec<u64>>,
+    }
+
+    impl FakeRemote {
+        pub fn add(&mut self, mod_id: u64, name: &str, files: Vec<(u64, &str, &str, Option<PathBuf>)>) {
+            self.infos.insert(
+                mod_id,
+                serde_json::from_value(serde_json::json!({
+                    "mod_id": mod_id, "name": name, "version": "1.0", "available": true
+                }))
+                .unwrap(),
+            );
+            let mut list = Vec::new();
+            for (fid, fname, file_name, archive) in files {
+                let size = archive.as_ref().map(|p| std::fs::metadata(p).unwrap().len());
+                list.push(NexusFile {
+                    file_id: fid,
+                    name: fname.into(),
+                    version: Some("1.0".into()),
+                    category_name: Some("MAIN".into()),
+                    is_primary: false,
+                    size_in_bytes: size,
+                    size_kb: None,
+                    file_name: file_name.into(),
+                    uploaded_timestamp: 0,
+                    description: None,
+                });
+                if let Some(p) = archive {
+                    self.archives.insert(fid, p);
+                }
+            }
+            self.files.insert(mod_id, list);
+        }
+    }
+
+    impl Remote for FakeRemote {
+        fn mod_info(&self, mod_id: u64) -> Result<ModInfo> {
+            self.infos.get(&mod_id).cloned().ok_or_else(|| anyhow!("not found on Nexus (404)"))
+        }
+        fn mod_files(&self, mod_id: u64) -> Result<Vec<NexusFile>> {
+            Ok(self.files.get(&mod_id).cloned().unwrap_or_default())
+        }
+        fn fetch_nexus(&self, _mod_id: u64, file_id: u64, dest: &Path, _e: Option<u64>) -> Result<u64> {
+            self.fetched.borrow_mut().push(file_id);
+            let src = self.archives.get(&file_id).ok_or_else(|| anyhow!("no archive for {file_id}"))?;
+            std::fs::create_dir_all(dest.parent().unwrap())?;
+            Ok(std::fs::copy(src, dest)?)
+        }
+        fn fetch_url(&self, _url: &str, _dest: &Path, _e: Option<u64>) -> Result<u64> {
+            bail!("no network in tests")
+        }
+    }
+
+    #[test]
+    fn plans_and_reports_all_errors_at_once() {
+        let t = tempfile::tempdir().unwrap();
+        let mut r = FakeRemote::default();
+        r.add(10, "Good Mod", vec![(100, "Good Mod", "good.7z", None)]);
+        let recipe = t.path().join("pack.toml");
+        std::fs::write(
+            &recipe,
+            r#"
+            [pack]
+            name = "t"
+            [[mod]]
+            name = "Good"
+            nexus = 10
+            why = "x"
+            [[mod]]
+            name = "Ghost"
+            nexus = 99
+            why = "x"
+            [[mod]]
+            name = "Local"
+            archive = "missing.zip"
+            why = "x"
+            "#,
+        )
+        .unwrap();
+        let err = plan(&recipe, &r).unwrap_err().to_string();
+        assert!(err.contains("2 mod(s)") && err.contains("Ghost") && err.contains("Local"), "{err}");
+
+        std::fs::write(&recipe, "[pack]\nname='t'\n[[mod]]\nname='Good'\nnexus=10\nwhy='x'\n").unwrap();
+        let (lock, _) = plan(&recipe, &r).unwrap();
+        assert_eq!(lock.mods[0].files[0].file_id, Some(100));
+        assert_eq!(lock.mods[0].nexus_name.as_deref(), Some("Good Mod"));
+        let lp = lock_path(&recipe);
+        assert!(lp.ends_with("pack.lock.json"));
+        lock.save(&lp).unwrap();
+        let back = Lock::load(&lp).unwrap();
+        assert!(!back.is_stale(&recipe).unwrap());
+        std::fs::write(&recipe, "[pack]\nname='t2'\n").unwrap();
+        assert!(back.is_stale(&recipe).unwrap());
+    }
+
+    #[test]
+    fn url_names() {
+        assert_eq!(url_file_name("https://x.org/a/b/Mod-1.2.7z?dl=1").as_deref(), Some("Mod-1.2.7z"));
+        assert_eq!(url_file_name("https://x.org/download"), None);
+    }
+}

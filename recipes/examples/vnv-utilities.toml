@@ -1,0 +1,158 @@
+# The utilities section of the Viva New Vegas guide (vivanewvegas.moddinglinked.com),
+# as a Pip recipe. It is a starting point, not a finished pack: the guide is the
+# authority, and its order and file choices change. Every Nexus ID below was
+# checked against Nexus when this file was written; check again with
+# `pipnv mod <id>` before relying on it. Names here are only MO2 folder
+# labels; `pipnv plan` prints each mod's real Nexus name.
+#
+# Order matters: later mods win file conflicts in MO2.
+
+[pack]
+name = "VNV Utilities"
+description = "Engine fixes and script extenders every New Vegas modlist starts from."
+
+# Patchers Pip cannot run for you. They change the game executable or files
+# outside MO2, so they are shown as steps instead.
+
+[[mod]]
+name = "FNV 4GB Patcher"
+nexus = 62552
+target = "manual"
+steps = "Put the patcher in the game folder (next to FalloutNV.exe) and run it once, as the mod page describes. Install xNVSE first."
+category = "Patchers"
+
+[[mod]]
+name = "Epic Games Patcher"
+nexus = 81281
+target = "manual"
+enabled = false
+steps = "Only for the Epic Games Store copy. Follow the mod page instructions before running the 4GB patcher."
+category = "Patchers"
+
+[[mod]]
+name = "Vanilla BSAs Patcher"
+nexus = 98738
+target = "manual"
+steps = "Run it once against the game folder, as the mod page describes."
+category = "Patchers"
+
+[[mod]]
+name = "UEESM Fixes"
+nexus = 92289
+target = "manual"
+steps = "Run it once, as the mod page describes."
+category = "Patchers"
+
+# Script extender: goes in the game folder, not in MO2.
+
+[[mod]]
+name = "xNVSE"
+nexus = 67883
+target = "game-root"
+category = "Utilities"
+why = "The script extender. Almost every modern New Vegas mod needs it."
+
+# NVSE plugins and engine fixes.
+
+[[mod]]
+name = "JIP LN NVSE Plugin"
+nexus = 58277
+files = ["JIP LN NVSE Plugin", "JIP LN Settings INI"]
+category = "Utilities"
+why = "Engine fixes and script functions that most of the mod scene depends on."
+
+[[mod]]
+name = "JohnnyGuitar NVSE"
+nexus = 66927
+category = "Utilities"
+why = "More script functions and engine fixes; required by many newer mods."
+
+[[mod]]
+name = "JohnnyGuitar NVSE INI Preset"
+nexus = 86200
+category = "Utilities"
+why = "The guide's recommended JohnnyGuitar settings."
+
+[[mod]]
+name = "ShowOff xNVSE Plugin"
+nexus = 72541
+category = "Utilities"
+why = "Script functions required by many newer mods."
+
+[[mod]]
+name = "New Vegas Tick Fix"
+nexus = 66537
+category = "Utilities"
+why = "Fixes timing, stutter and several engine bugs. One of the biggest stability wins."
+
+[[mod]]
+name = "kNVSE Animation Plugin"
+nexus = 71336
+category = "Utilities"
+why = "Animation framework that weapon and animation mods build on."
+
+[[mod]]
+name = "User Interface Organizer"
+nexus = 57174
+category = "Utilities"
+why = "Lets UI mods coexist without overwriting each other's menus."
+
+[[mod]]
+name = "hNVSE"
+nexus = 85748
+category = "Utilities"
+why = "Part of the VNV utilities baseline."
+
+[[mod]]
+name = "ITR"
+nexus = 96922
+category = "Utilities"
+why = "Part of the VNV utilities baseline."
+
+[[mod]]
+name = "Mod Limit Fix"
+nexus = 68714
+category = "Utilities"
+why = "Raises the open-file limit so the game survives more than about 139 plugins."
+
+[[mod]]
+name = "Crash Logger"
+nexus = 82540
+category = "Utilities"
+why = "Writes a crash log, so crashes can actually be diagnosed."
+
+[[mod]]
+name = "Improved Console"
+nexus = 70801
+category = "Utilities"
+why = "A usable console for testing and fixing things in game."
+
+[[mod]]
+name = "Console Paste"
+nexus = 65906
+category = "Utilities"
+why = "Paste into the console."
+
+[[mod]]
+name = "Shader Loader"
+nexus = 87814
+category = "Utilities"
+why = "Needed by shader and lighting mods."
+
+[[mod]]
+name = "ISControl"
+nexus = 75417
+category = "Utilities"
+why = "Part of the VNV utilities baseline; visual mods use it."
+
+[[mod]]
+name = "No Exit to Main Menu"
+nexus = 86136
+category = "Utilities"
+why = "Part of the VNV utilities baseline (stability)."
+
+[[mod]]
+name = "ML Utilities Checker"
+nexus = 79358
+category = "Utilities"
+why = "Warns in game when a required utility is missing or out of date."

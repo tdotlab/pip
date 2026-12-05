@@ -1,0 +1,444 @@
+//! Nexus Mods client: v1 REST for mod info, files and download links,
+//! v2 GraphQL for search (v1 has no search).
+//!
+//! Uses a personal API key. That is allowed for personal use without
+//! approval; a public release with Nexus SSO needs an approved app
+//! registration (see docs/DECISIONS.md). Direct download links require
+//! Premium.
+
+use crate::recipe::FileSel;
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::Duration;
+
+const API: &str = "https://api.nexusmods.com/v1";
+const GRAPHQL: &str = "https://api.nexusmods.com/v2/graphql";
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct RateLimits {
+    pub hourly_remaining: Option<u32>,
+    pub daily_remaining: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct User {
+    pub user_id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub is_premium: bool,
+    #[serde(default)]
+    pub is_supporter: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ModInfo {
+    pub mod_id: u64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub adult_content: bool,
+    #[serde(default)]
+    pub endorsement_count: Option<u64>,
+    #[serde(default)]
+    pub updated_timestamp: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct NexusFile {
+    pub file_id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub category_name: Option<String>,
+    #[serde(default)]
+    pub is_primary: bool,
+    #[serde(default)]
+    pub size_in_bytes: Option<u64>,
+    #[serde(default)]
+    pub size_kb: Option<u64>,
+    pub file_name: String,
+    #[serde(default)]
+    pub uploaded_timestamp: u64,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+impl NexusFile {
+    pub fn size_bytes(&self) -> Option<u64> {
+        self.size_in_bytes.or(self.size_kb.map(|k| k * 1024))
+    }
+
+    /// MAIN, UPDATE, OPTIONAL, MISCELLANEOUS are current; OLD_VERSION,
+    /// ARCHIVED and DELETED are not.
+    pub fn is_current(&self) -> bool {
+        !matches!(
+            self.category_name.as_deref().map(str::to_ascii_uppercase).as_deref(),
+            Some("OLD_VERSION") | Some("ARCHIVED") | Some("DELETED") | Some("REMOVED")
+        )
+    }
+
+    pub fn is_main(&self) -> bool {
+        self.category_name.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("MAIN"))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FilesResponse {
+    files: Vec<NexusFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadLink {
+    #[serde(rename = "URI")]
+    uri: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SearchHit {
+    #[serde(rename = "modId")]
+    pub mod_id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub endorsements: Option<u64>,
+    #[serde(default)]
+    pub downloads: Option<u64>,
+}
+
+pub struct Nexus {
+    agent: ureq::Agent,
+    key: String,
+    limits: Cell<RateLimits>,
+}
+
+fn header_u32(resp: &ureq::http::Response<ureq::Body>, name: &str) -> Option<u32> {
+    resp.headers().get(name)?.to_str().ok()?.trim().parse().ok()
+}
+
+fn explain(err: ureq::Error, what: &str) -> anyhow::Error {
+    match err {
+        ureq::Error::StatusCode(401) => anyhow!("{what}: Nexus rejected the API key (401)"),
+        ureq::Error::StatusCode(403) => anyhow!("{what}: forbidden (403); download links need Nexus Premium"),
+        ureq::Error::StatusCode(404) => anyhow!("{what}: not found on Nexus (404)"),
+        ureq::Error::StatusCode(429) => anyhow!("{what}: Nexus rate limit hit (429); wait an hour"),
+        other => anyhow!("{what}: {other}"),
+    }
+}
+
+impl Nexus {
+    pub fn new(key: impl Into<String>) -> Nexus {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .user_agent(format!("{}/{} (+https://github.com/tdotlab/pip)", crate::APP_NAME, crate::APP_VERSION))
+            .build()
+            .into();
+        Nexus { agent, key: key.into(), limits: Cell::new(RateLimits::default()) }
+    }
+
+    pub fn from_config() -> Result<Nexus> {
+        let (key, _) = crate::config::load_key()?;
+        Ok(Nexus::new(key))
+    }
+
+    pub fn limits(&self) -> RateLimits {
+        self.limits.get()
+    }
+
+    fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let url = format!("{API}{path}");
+        let mut resp = self
+            .agent
+            .get(&url)
+            .header("apikey", &self.key)
+            .header("Application-Name", crate::APP_NAME)
+            .header("Application-Version", crate::APP_VERSION)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|e| explain(e, path))?;
+        self.limits.set(RateLimits {
+            hourly_remaining: header_u32(&resp, "x-rl-hourly-remaining"),
+            daily_remaining: header_u32(&resp, "x-rl-daily-remaining"),
+        });
+        resp.body_mut().read_json::<T>().with_context(|| format!("decoding {path}"))
+    }
+
+    pub fn validate(&self) -> Result<User> {
+        self.get_json("/users/validate.json")
+    }
+
+    pub fn mod_info(&self, mod_id: u64) -> Result<ModInfo> {
+        self.get_json(&format!("/games/{}/mods/{mod_id}.json", crate::GAME_DOMAIN))
+    }
+
+    pub fn mod_files(&self, mod_id: u64) -> Result<Vec<NexusFile>> {
+        let r: FilesResponse = self.get_json(&format!("/games/{}/mods/{mod_id}/files.json", crate::GAME_DOMAIN))?;
+        Ok(r.files)
+    }
+
+    pub fn download_url(&self, mod_id: u64, file_id: u64) -> Result<String> {
+        let links: Vec<DownloadLink> =
+            self.get_json(&format!("/games/{}/mods/{mod_id}/files/{file_id}/download_link.json", crate::GAME_DOMAIN))?;
+        links
+            .into_iter()
+            .next()
+            .map(|l| l.uri)
+            .ok_or_else(|| anyhow!("Nexus returned no download link for mod {mod_id} file {file_id}"))
+    }
+
+    fn graphql(&self, query: &str, vars: serde_json::Value) -> Result<serde_json::Value> {
+        let body = serde_json::json!({ "query": query, "variables": vars });
+        let mut resp = self
+            .agent
+            .post(GRAPHQL)
+            .header("apikey", &self.key)
+            .header("Application-Name", crate::APP_NAME)
+            .header("Application-Version", crate::APP_VERSION)
+            .send_json(&body)
+            .map_err(|e| explain(e, "GraphQL search"))?;
+        let v: serde_json::Value = resp.body_mut().read_json()?;
+        if let Some(errs) = v.get("errors").filter(|e| !e.is_null()) {
+            bail!("Nexus GraphQL errors: {errs}");
+        }
+        v.get("data").cloned().ok_or_else(|| anyhow!("GraphQL response has no data"))
+    }
+
+    /// Search New Vegas mods by name. The v2 schema is not formally
+    /// documented; if the richer query fails, a minimal one is tried.
+    pub fn search(&self, term: &str, count: u32) -> Result<Vec<SearchHit>> {
+        let fields_full = "modId name summary version endorsements downloads";
+        let fields_min = "modId name";
+        let mut last_err = None;
+        for fields in [fields_full, fields_min] {
+            let query = format!(
+                "query PipSearch($game: String!, $term: String!, $count: Int!) {{ \
+                   mods(filter: {{ gameDomainName: {{ value: $game, op: EQUALS }}, name: {{ value: $term, op: WILDCARD }} }}, \
+                        sort: {{ endorsements: {{ direction: DESC }} }}, count: $count) {{ nodes {{ {fields} }} }} }}"
+            );
+            let vars = serde_json::json!({ "game": crate::GAME_DOMAIN, "term": term, "count": count });
+            match self.graphql(&query, vars) {
+                Ok(data) => return parse_search(&data),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap())
+    }
+
+    /// Stream `url` to `dest`. Writes to `dest.part` and renames when done.
+    /// Checks the size against `expected` when Nexus told us one.
+    pub fn download_to(
+        &self,
+        url: &str,
+        dest: &Path,
+        expected: Option<u64>,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64> {
+        download(&self.agent, url, dest, expected, progress)
+    }
+}
+
+/// Plain download, also used for non-Nexus `url` sources.
+pub fn download(
+    agent: &ureq::Agent,
+    url: &str,
+    dest: &Path,
+    expected: Option<u64>,
+    progress: &mut dyn FnMut(u64),
+) -> Result<u64> {
+    let resp = agent.get(url).call().map_err(|e| explain(e, "download"))?;
+    let (_, body) = resp.into_parts();
+    let mut reader = body.into_reader();
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let part = dest.with_extension(format!(
+        "{}.part",
+        dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
+    ));
+    let mut out = std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+    let mut buf = vec![0u8; 1 << 16];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        total += n as u64;
+        progress(total);
+    }
+    out.flush()?;
+    drop(out);
+    if let Some(exp) = expected {
+        // Callers pass only exact byte sizes (Nexus `size_in_bytes`), never
+        // the rounded `size_kb`.
+        if exp != total {
+            let _ = std::fs::remove_file(&part);
+            bail!("download size mismatch for {}: expected {exp} bytes, got {total}", dest.display());
+        }
+    }
+    std::fs::rename(&part, dest)?;
+    Ok(total)
+}
+
+pub fn plain_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .user_agent(format!("{}/{}", crate::APP_NAME, crate::APP_VERSION))
+        .build()
+        .into()
+}
+
+fn parse_search(data: &serde_json::Value) -> Result<Vec<SearchHit>> {
+    let nodes = data.pointer("/mods/nodes").cloned().ok_or_else(|| anyhow!("search response has no mods.nodes"))?;
+    Ok(serde_json::from_value(nodes)?)
+}
+
+/// Pick Nexus files for a recipe entry. Deterministic policy:
+///
+/// * an ID must exist (old versions allowed, since it was pinned on purpose);
+/// * a name matches current files exactly (ignoring case), else as a
+///   substring, and must match exactly one file;
+/// * no selector means the primary MAIN file, else the only MAIN file;
+///   several MAIN files with no selector is an error listing them.
+pub fn select_files(files: &[NexusFile], sels: &[FileSel]) -> Result<Vec<NexusFile>> {
+    let current: Vec<&NexusFile> = files.iter().filter(|f| f.is_current()).collect();
+    if sels.is_empty() {
+        let mains: Vec<&NexusFile> = current.iter().copied().filter(|f| f.is_main()).collect();
+        if let Some(p) = mains.iter().find(|f| f.is_primary) {
+            return Ok(vec![(*p).clone()]);
+        }
+        return match mains.len() {
+            1 => Ok(vec![mains[0].clone()]),
+            0 => bail!("no MAIN file; pick one with `files`:\n{}", list(&current)),
+            _ => bail!("several MAIN files; pick with `files`:\n{}", list(&mains)),
+        };
+    }
+    let mut out = Vec::new();
+    for sel in sels {
+        let f = match sel {
+            FileSel::Id(id) => files
+                .iter()
+                .find(|f| f.file_id == *id)
+                .ok_or_else(|| anyhow!("{sel} does not exist on this mod:\n{}", list(&current)))?,
+            FileSel::Name(n) => {
+                let exact: Vec<&&NexusFile> = current.iter().filter(|f| f.name.eq_ignore_ascii_case(n)).collect();
+                let pool: Vec<&NexusFile> = if exact.is_empty() {
+                    let needle = n.to_lowercase();
+                    current.iter().copied().filter(|f| f.name.to_lowercase().contains(&needle)).collect()
+                } else {
+                    exact.into_iter().copied().collect()
+                };
+                match pool.len() {
+                    1 => pool[0],
+                    0 => bail!("no current file matches {sel}:\n{}", list(&current)),
+                    _ => {
+                        // Prefer MAIN over others when a name is shared.
+                        let mains: Vec<&NexusFile> = pool.iter().copied().filter(|f| f.is_main()).collect();
+                        if mains.len() == 1 {
+                            mains[0]
+                        } else {
+                            bail!("{sel} matches several files; use a file ID:\n{}", list(&pool))
+                        }
+                    }
+                }
+            }
+        };
+        if out.iter().any(|o: &NexusFile| o.file_id == f.file_id) {
+            bail!("{sel} selects file #{} twice", f.file_id);
+        }
+        out.push(f.clone());
+    }
+    Ok(out)
+}
+
+fn list(files: &[&NexusFile]) -> String {
+    files
+        .iter()
+        .map(|f| {
+            format!(
+                "    #{} {} [{}] v{}",
+                f.file_id,
+                f.name,
+                f.category_name.as_deref().unwrap_or("?"),
+                f.version.as_deref().unwrap_or("?")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files() -> Vec<NexusFile> {
+        serde_json::from_value::<FilesResponse>(serde_json::json!({
+            "files": [
+                {"file_id": 1, "name": "JIP LN NVSE Plugin", "category_name": "MAIN", "is_primary": false, "file_name": "jip-1.zip", "size_in_bytes": 10},
+                {"file_id": 2, "name": "JIP LN Settings INI", "category_name": "MAIN", "file_name": "jip-ini.zip"},
+                {"file_id": 3, "name": "JIP LN NVSE Plugin", "category_name": "OLD_VERSION", "file_name": "jip-0.zip"},
+                {"file_id": 4, "name": "JIP LN NVSE Plugin - Hotfix", "category_name": "UPDATE", "file_name": "hf.zip"}
+            ],
+            "file_updates": []
+        }))
+        .unwrap()
+        .files
+    }
+
+    #[test]
+    fn exact_name_beats_substring_and_skips_old_versions() {
+        let got = select_files(&files(), &[FileSel::Name("jip ln nvse plugin".into())]).unwrap();
+        assert_eq!(got[0].file_id, 1);
+    }
+
+    #[test]
+    fn substring_and_ids() {
+        let got = select_files(&files(), &[FileSel::Name("settings".into()), FileSel::Id(3)]).unwrap();
+        assert_eq!(got.iter().map(|f| f.file_id).collect::<Vec<_>>(), vec![2, 3]);
+    }
+
+    #[test]
+    fn ambiguous_without_selector_lists_choices() {
+        let err = select_files(&files(), &[]).unwrap_err().to_string();
+        assert!(err.contains("several MAIN files") && err.contains("#2 JIP LN Settings INI"), "{err}");
+    }
+
+    #[test]
+    fn primary_main_wins_without_selector() {
+        let mut f = files();
+        f[1].is_primary = true;
+        assert_eq!(select_files(&f, &[]).unwrap()[0].file_id, 2);
+    }
+
+    #[test]
+    fn ambiguous_substring_errors() {
+        let err = select_files(&files(), &[FileSel::Name("JIP".into())]).unwrap_err().to_string();
+        assert!(err.contains("matches several"), "{err}");
+    }
+
+    #[test]
+    fn parses_search_nodes() {
+        let data =
+            serde_json::json!({"mods": {"nodes": [{"modId": 58277, "name": "JIP LN NVSE Plugin", "endorsements": 9}]}});
+        let hits = parse_search(&data).unwrap();
+        assert_eq!(hits[0].mod_id, 58277);
+    }
+}

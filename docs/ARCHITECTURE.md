@@ -1,0 +1,50 @@
+# Architecture
+
+## Shape
+
+```
+recipe.toml  --pipnv plan-->  recipe.lock.json  --pipnv apply-->  MO2 instance
+ (human/agent)  (Nexus API)    (exact files)       (download, unpack, install)
+```
+
+Judgment (which mods, which options) lives in the recipe and is made by a person
+or an agent. Everything after the recipe is deterministic code. The agent never
+writes MO2 files directly; the skill tells it to go through `pipnv`.
+
+## pip-core modules
+
+| Module | Job |
+|---|---|
+| `recipe` | TOML schema (`[pack]`, `[[mod]]`), offline validation. Targets: `data` (MO2 mod), `game-root` (next to FalloutNV.exe), `manual` (steps shown to the user). |
+| `lock` | `plan()` resolves a recipe through the `Remote` trait into a `Lock` (exact file IDs, names, sizes). `recipe_hash` makes stale locks detectable. Fingerprints per mod drive idempotent installs. |
+| `nexus` | Nexus API: v1 REST (`apikey` header) for user, mod, files, download links; v2 GraphQL for search. Downloads stream to `.part` and are size-checked. Implements `Remote`. |
+| `config` | API key from `NEXUS_API_KEY` or `%APPDATA%\pip\nexus.key`. |
+| `archive` | Unpack: zip natively (path-traversal safe), everything else through 7-Zip. |
+| `layout` | Decide what in an extracted archive is the Data root: a FOMOD, a `Data` folder, a single wrapper folder, or files as-is. |
+| `fomod` | Parse `ModuleConfig.xml` (UTF-8/UTF-16), resolve choices (recipe choices, else Required/Recommended defaults), evaluate flag/file dependencies, copy files by priority. |
+| `plugins` | Read plugin headers (esplugin), order plugins (base masters, masters, then the rest; stable topological sort over the user's existing order), check masters and limits. |
+| `mo2` | Find and read instances (`ModOrganizer.ini`, Qt INI values), parse/merge/write `modlist.txt`, `plugins.txt`, `loadorder.txt`, `meta.ini`, download `.meta`; detect a running MO2. |
+| `apply` | The only writer. Order per run: refuse if MO2 runs; for each changed mod fetch, unpack to `pip/staging`, build the folder, swap it into `mods/`; copy game-root files with backup; save state after each mod; back up the profile; merge the modlist; rewrite plugin files; run the check. Also `health()` for `pipnv check` and `single_archive_lock()` for `pipnv install`. |
+| `paths` | Case-insensitive path lookup and merge, path safety. |
+
+## On-disk state
+
+`<instance>/pip/state.json` records, per mod Pip installed, its fingerprint and
+(for game-root mods) the files it placed. `pip/backups/<timestamp>/` holds the
+profile files and any folder or game file Pip replaced. `pip/staging/` is
+scratch and is removed after a run.
+
+## Modlist placement
+
+MO2's `modlist.txt` lists the highest-priority mod first. Pip writes its mods as
+a block at the top, in reverse recipe order, so later recipe entries win
+conflicts and Pip's pack overrides the user's own mods. A mod Pip installed
+earlier that has left the recipe is disabled (its folder is kept). `pipnv
+install` uses partial mode, which adds one mod without disabling the rest.
+
+## Testing
+
+Everything is testable offline: `lock::tests::FakeRemote` stands in for Nexus,
+`archive::tests::make_zip` and `plugins::tests::write_plugin` build fixtures,
+and `apply::tests` runs a full install into a fake MO2 instance (game-root,
+manual, multi-file, FOMOD, patch plugin), then checks idempotence.
