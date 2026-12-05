@@ -1,7 +1,7 @@
 # Status
 
 Groundwork, a live run against Nexus, and a first apply into a real (throwaway)
-MO2 2.5.2 instance. Whether MO2 agrees with the result is still to be checked.
+MO2 2.5.2 instance that MO2 accepted. The game has not been launched from it.
 
 ## Verified
 
@@ -25,14 +25,20 @@ MO2 2.5.2 instance. Whether MO2 agrees with the result is still to be checked.
   7z), 17 mods installed, `pipnv check` consistent, a second apply a no-op, game
   folder untouched. Nexus download links carry raw spaces in the file name; Pip
   percent-encodes them. JohnnyGuitar NVSE, which has no byte size, installed.
+- MO2 2.5.2 opened that instance: mods enabled in recipe order (top line of
+  `modlist.txt` is the highest priority, shown at the bottom of MO2's list), the
+  INI preset winning its conflict, the new plugin ticked and the inactive DLC
+  left unticked, no mod or game warnings in the window. After MO2 closed,
+  `modlist.txt`, `plugins.txt`, `loadorder.txt`, every `meta.ini` and download
+  `.meta` read the same as Pip wrote them, and a third apply was a no-op.
 
 ## Unverified (check before trusting)
 
-- MO2: `modlist.txt` top line = highest priority; `plugins.txt` for New Vegas
-  listing `FalloutNV.esm` and DLC masters; `gameName=FalloutNV` in `meta.ini`
-  and download `.meta`. Open MO2 after an apply and see whether it agrees.
-- Pip rewrites `loadorder.txt` with the DLC masters in its own fixed order,
-  which differed from the fresh instance's (all DLC inactive there).
+- A profile with DLC active, and an existing profile with the user's own mods
+  (covered by offline tests only).
+- In game: nothing has been launched from an instance Pip built, and xNVSE has
+  not been put into a real game folder.
+- MO2's Category column stays empty for Pip's mods (Pip writes no category).
 - MO2's newer OAuth login (development branch, not released): Pip detects it
   but cannot use it.
 - RAR archives: need the full `7z.exe`; untested.
@@ -41,7 +47,8 @@ MO2 2.5.2 instance. Whether MO2 agrees with the result is still to be checked.
 
 ## Next
 
-- Open the applied instance in MO2; fix what it disagrees with.
+- Install xNVSE into a real game folder and launch the game from MO2.
+- Try a real FOMOD mod and one with DLC masters.
 - `pipnv fetch <recipe> [--mod NAME]`: download archives without installing, so
   an agent can inspect FOMOD options before the first apply.
 - Removing game-folder files when a game-root mod is disabled or leaves the
