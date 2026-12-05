@@ -1,8 +1,9 @@
 # Status
 
 Groundwork, live runs against Nexus, applies into real MO2 2.5.2 instances, a
-first round with real FOMOD installers, and first launches: New Vegas started a
-new game from a Pip-built instance, passed the VNV utility checker and saved.
+first round with real FOMOD installers, and launches: New Vegas started a new
+game from a Pip-built instance, passed the VNV utility checker and saved, and a
+larger list with the guide's bug fixes and an MCM mod played into Goodsprings.
 
 ## Verified
 
@@ -72,6 +73,29 @@ new game from a Pip-built instance, passed the VNV utility checker and saved.
   plugins, since those live in MO2) and reached the main menu with the user's
   saves offered.
 
+- Content list, 2026-12-05: the utilities example plus the guide's bug fixes
+  (YUP, NVSE Plus, Stewie Tweaks, WMIM, Iron Sights Aligned, NVMIM, SMIM and
+  the rest), MCM, JAM with the guide's JAM config, and Interior Lighting
+  Overhaul. 30 archives, 27 mods installed, `pipnv check` consistent with 23
+  active plugins, a second apply a no-op. Mods dropped from the recipe (ML
+  Utilities Checker, Weapon Animation Replacers) were disabled with folders
+  kept. Iron Sights Aligned's installer defaulted to Vanilla meshes; the
+  recipe now picks WMIM and the YUP patch and lists WMIM above it.
+- The first launch of that list stopped at "nvse_stewie_tweaks.ini not found":
+  Stewie Tweaks ships its INI as a second main file, and an earlier recipe note
+  had claimed it ran on defaults. Naming both files fixed it.
+- Vanilla BSAs Patcher, run by hand with the owner's agreement, into an empty
+  MO2 mod as its Custom output path: hashes verified, all 9 archives
+  processed. Its Vorbis upgrade still replaced `libvorbis.dll` and
+  `libvorbisfile.dll` and added `ogg.dll` in the game folder. The output mod,
+  enabled by hand outside Pip's block, stayed in place through later applies.
+- Launch of that list: xNVSE and its plugins loaded, the pause menu showed Mod
+  Configuration with JAM's pages working, an older test save loaded (warning
+  only about the removed ML Utilities Checker.esm, then one popup per newly
+  ticked DLC), the character walked out into Goodsprings and quicksaved into
+  the profile's saves. The 27 saves and both INIs under My Games stayed
+  byte-identical.
+
 ## Known limits
 
 - FOMOD version requirements (game, script extender, mod manager) are assumed
@@ -83,14 +107,21 @@ new game from a Pip-built instance, passed the VNV utility checker and saved.
   listed earlier in the recipe, not later ones.
 - C# script installers cannot be run.
 - Pip does not write INI settings, so a guide's INI block is a manual step.
+- `plan` shows a blank size for files Nexus reports no size for (JohnnyGuitar
+  NVSE, itr nvse config, NVMIM YUP Patch), and its total leaves them out.
 
 ## Unverified (check before trusting)
 
 - An existing profile with the user's own mods (offline tests only).
-- Play beyond Doc Mitchell's house, loading a save, stability over a long
-  session, and an MCM menu with a mod registered in it.
-- The BSA patcher and UEESM fixes steps have not been carried out. The 4GB
-  patcher has only been run on the Steam copy.
+- Stability over a long session, and loading a save made with the full list
+  (only an older save was loaded).
+- The UEESM Fixes step has not been carried out; its step text comes from
+  reading the installer. The patchers have only been run on the Steam copy.
+- The game folder has not been re-hashed against its pre-patcher listing since
+  the BSA patcher ran (expected: the three Vorbis DLLs, plus game logs).
+- `url` and `archive` mod sources (files not on Nexus) are tested offline
+  only. The guide's Stewie Tweaks preset, a GitHub release, is still a manual
+  step in the test list.
 - MO2's Category column stays empty for Pip's mods (Pip writes no category).
 - MO2's newer OAuth login (development branch, not released): Pip detects it
   but cannot use it.
@@ -100,8 +131,8 @@ new game from a Pip-built instance, passed the VNV utility checker and saved.
 
 ## Next
 
-- Carry out the BSA patcher and UEESM steps, add a list with real content (and
-  an MCM mod), and play past Goodsprings.
+- Run UEESM Fixes; fetch the Stewie Tweaks preset through a `url` entry.
+- Show unknown file sizes as unknown in `plan` and say the total is partial.
 - Decide whether a recipe should be able to set INI values in the profile
   (FalloutCustom.ini).
 - `pipnv fetch <recipe> [--mod NAME]`: download archives without installing, so

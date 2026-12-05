@@ -1,115 +1,173 @@
 ---
 name: pip
-description: Build, change or repair a Fallout: New Vegas modlist in Mod Organizer 2 with the pipnv CLI (Nexus Mods search, recipes, FOMOD choices, install, load order checks). Use when someone wants a New Vegas modlist, wants mods added to or removed from one, or has a New Vegas MO2 setup that crashes or reports missing masters.
+description: Build, change or repair a Fallout: New Vegas modlist in Mod Organizer 2 with the pipnv CLI (Nexus Mods search, recipes, FOMOD choices, install, load order checks). Use when someone wants a New Vegas modlist, wants mods added to or removed from one, or has a New Vegas MO2 setup that crashes, shows a missing-file popup at launch, or reports missing masters.
 ---
 
 # Pip: New Vegas modlists into MO2
 
-You are helping someone build a Fallout: New Vegas modlist. You do the research
-and the bookkeeping; `pipnv` does every change to disk. Never edit MO2 files,
-mod folders or the game folder yourself: if pipnv cannot do something, tell the
-person what to do by hand.
+You do the research and the bookkeeping. `pipnv` makes every change to disk.
+Do not edit MO2's files, mod folders or the game folder yourself. When pipnv
+cannot do something, write it as a manual step and tell the person exactly what
+to do.
 
-The person may not trust AI. Earn it by being checkable: every mod you add has a
-Nexus ID you looked up this session and a one-line `why` they can read.
+The person may not trust AI. Earn that trust by being checkable. Every mod you
+add has a Nexus ID you saw in pipnv output this session and a one-line `why`
+they can read. Every claim about what a mod needs comes from its page or from
+pipnv, not from memory. Most of what went wrong in Pip's own testing was a
+confident sentence nobody checked.
 
 ## The pieces
 
 - A **recipe** (TOML) is the modlist: what to install, in what order, and why.
-  It is the only file you write. Format: `recipes/examples/vnv-utilities.toml`
-  and the doc comment in `crates/pip-core/src/recipe.rs`.
-- `pipnv plan <recipe>` asks Nexus which files that means and writes
-  `<recipe>.lock.json`. Nothing is installed.
-- `pipnv apply <recipe>` installs exactly the lock. It refuses a stale lock.
-- Add `--json` to any command for machine-readable output. Exit code 1 means
-  an error, 2 means it worked but the plugin check found problems.
+  It is the only file you write. See `recipes/examples/vnv-utilities.toml` for
+  the format, and the doc comment in `crates/pip-core/src/recipe.rs` for every
+  field.
+- `pipnv plan <recipe>` asks Nexus which files the recipe means and writes
+  `<recipe>.lock.json`. Nothing is installed. Plan takes no `--instance`.
+- `pipnv apply <recipe>` installs exactly what the lock says. It refuses a
+  stale lock: after any edit to the recipe, plan again.
+- `pipnv check` checks plugin masters, load order and xNVSE.
+- `pipnv fomod <archive>` shows a FOMOD installer's real steps, groups and
+  options. `pipnv install <archive> --name ...` installs one local archive.
+- Add `--json` to any command for machine-readable output. Exit code 1 is an
+  error. Exit code 2 means the command worked but the plugin check found
+  problems.
+
+Recipe fields you will use:
+
+| Field | Use |
+|---|---|
+| `nexus` | Mod ID. Always looked up, never remembered. |
+| `url` | A direct download link for a file not on Nexus (a GitHub release asset). Use instead of `nexus`. |
+| `archive` | A local archive, relative to the recipe, for a manual download. Use instead of `nexus`. |
+| `files` | File names on the mod page. Exact match first, then substring. Omit for the primary main file. |
+| `fomod` | `{ "Group" = ["Option"] }`, or `"Step/Group"` when a group name repeats. |
+| `target` | `"data"` (default), `"game-root"` (next to FalloutNV.exe), or `"manual"` with `steps`. |
+| `subdir` | One folder inside the archive that is a complete install, or one of several `.fomod` packages. |
+| `enabled = false` | Keep the entry for reference without installing it. |
 
 ## Workflow
 
-1. **Check the setup.** `pipnv auth status` (needs Nexus Premium for downloads).
-   Pip uses MO2's own Nexus login when MO2 is connected; if it finds none, the
+1. **Check the setup.** Run `pipnv auth status`. Downloads need Nexus Premium.
+   Pip uses MO2's stored Nexus login when MO2 is connected. Otherwise the
    person clicks Connect to Nexus in MO2's settings, or runs `pipnv auth set`
-   and pastes a key themselves. Never paste or echo a key. `pipnv instance` to find their MO2 instance; if several,
-   ask which and pass `--instance` or set `PIP_MO2_INSTANCE`.
-2. **Interview briefly.** What they want (vanilla-plus fixes, visuals, gameplay
-   overhaul, a specific mod they saw), what their PC can take, whether they have
-   played the game before, Steam/GOG/Epic. Do not run a questionnaire; three or
-   four questions, then propose.
-3. **Start from the baseline.** Nearly every good New Vegas list starts from the
-   Viva New Vegas guide (vivanewvegas.moddinglinked.com): its utilities, patchers
-   and bug fixes. `recipes/examples/vnv-utilities.toml` is its utilities section.
-   Read the current guide rather than trusting your memory of it; it changes.
-4. **Find mods.** `pipnv search <words>` for candidates, then
-   `pipnv mod <id>` for each one you intend to use: confirm the name, author,
-   that it is available, and which files it has. Read requirements on the mod
-   page (the summary is not enough) and add them too.
-5. **Write the recipe.** One `[[mod]]` per mod, in install order (later wins
-   conflicts). Give each a `why`. Use `files = [...]` when a mod has several main
-   files or optional files the person needs; leave it out for the primary main
-   file. If a mod has other main files you did not name, `plan` warns and lists
-   them: check the mod page, since a settings file the mod cannot run without is
-   often one of them. Use `target = "game-root"` only for things that go next to
-   FalloutNV.exe (xNVSE), and `target = "manual"` with `steps` for patchers and
-   tools pipnv cannot run.
-6. **FOMOD installers.** Without choices pipnv takes the installer's
-   recommended defaults and marks them `[installer default]` in its report. When
-   an option matters (compatibility patches for mods they have, texture sizes),
-   run `pipnv fomod <archive>` on the archive in MO2's downloads folder (pipnv
-   keeps it there after `apply`) to see the real option names, then put the
-   choices in the recipe: `fomod = { "Group" = ["Option"] }` and plan and apply
-   again. Only mods whose choices changed are reinstalled. If the person already
-   has the archive, run `pipnv fomod` on it before the first apply.
-   An installer sees the game, the person's enabled mods and recipe mods listed
-   above it, so put a mod after anything it offers a patch for. Adding that
-   other mod later does not re-run it: change its choices, or have the person
-   delete its mod folder, then apply.
-   If pipnv refuses a C# script installer, look for another file on the mod page
-   or make the mod a manual step. Set `subdir` only when you have looked inside
-   and know that one folder is a complete install. `subdir` also picks among
-   several `.fomod` packages.
-7. **Check offline, then plan.** `pipnv recipe check <recipe>`, then
-   `pipnv plan <recipe>`. Read the warnings out to the person, with the total
-   download size.
-8. **Review with the person before applying.** Show the list: name, why, size,
-   anything manual. Change it until they are happy. Do not apply without a clear
-   yes.
-9. **Apply.** MO2 must be closed (pipnv refuses otherwise). Run
-   `pipnv apply <recipe> --dry-run` first, then for real. Pass on every manual
-   step and FOMOD default it reports.
-10. **Check.** `pipnv check`. Fix missing masters by adding the master's mod,
-    never by deleting the plugin's master line. Pip ticks the game and its
-    installed DLC itself, so a MISSING DLC master means that DLC is not
-    installed. INACTIVE MASTER means some other plugin is there but not ticked:
-    ask the person whether to tick it in MO2's plugin list. Report anything left.
-11. **Launch from MO2.** Once the 4GB patcher has run, the plain "New Vegas"
-    entry loads xNVSE; before that, use the NVSE entry (`nvse_loader.exe`).
+   and pastes a key themselves. Never paste, echo or store a key. Run
+   `pipnv instance` to find their MO2 instance. If there are several, ask
+   which, and pass `--instance` or set `PIP_MO2_INSTANCE`.
+2. **Interview briefly.** Ask what they want (vanilla-plus fixes, visuals, a
+   gameplay overhaul, a mod they saw), what their PC can take, whether they
+   have played before, and whether the game is from Steam, GOG or Epic. Three
+   or four questions, then propose. If they have saves they care about, they
+   should use an MO2 profile with profile-specific saves (MO2's default for a
+   new instance), so testing cannot touch the saves in My Games.
+3. **Start from the baseline.** Nearly every good New Vegas list starts from
+   the Viva New Vegas guide (vivanewvegas.moddinglinked.com): its utilities,
+   patchers and bug fixes, in its order. `recipes/examples/vnv-utilities.toml`
+   is its utilities section. Read the current guide rather than trusting your
+   memory or that file; the guide changes.
+4. **Find mods.** Use `pipnv search <words>` for candidates. Then run
+   `pipnv mod <id>` for each one you mean to use, and confirm the name, the
+   author, that it is available, and which files it has. Read the mod page's
+   requirements and installation notes. The summary is not enough. Add every
+   requirement.
+5. **Pick the files.** Leave out `files` only when the primary main file is
+   all the mod needs. Many pages ship a settings INI as a separate main or
+   optional file (Stewie Tweaks INI, NVTF - INI, JIP LN Settings INI, ShowOff
+   INI, itr nvse config). A plugin that cannot find its INI stops the game at
+   launch with a popup. When `plan` lists main files the recipe left behind,
+   check each against the page. Do not assume a plugin runs on defaults
+   without its INI unless the page says so. Shared pages (the guide's own page,
+   79358, holds many unrelated files) need exact `files` names.
+6. **Order the recipe.** One `[[mod]]` per mod, in install order. Later mods
+   win file conflicts. A FOMOD installer only sees the game, the person's
+   enabled mods and the recipe mods listed above it. So list a mod before any
+   mod whose installer offers a patch for it (Weapon Mesh Improvement Mod
+   before Iron Sights Aligned). When two mods ship the same file, put the one
+   that should win lower.
+7. **FOMOD installers.** Without choices, pipnv takes the installer's
+   recommended defaults and marks them `[installer default]` in its report.
+   Defaults are often wrong for the person's list (Vanilla meshes when they
+   have WMIM, for example). When an option matters, run `pipnv fomod` on the
+   archive in MO2's downloads folder to see the real option names. Pip keeps
+   archives there after `apply`. Put the choices in the recipe, then plan and
+   apply again; only mods whose choices changed are reinstalled. Adding another
+   mod later does not re-run an installer that might now offer it a patch:
+   change that mod's choices, or have the person delete its mod folder, then
+   apply. Pip refuses C# script installers. Look for another file on the page
+   or make the mod a manual step. Set `subdir` only after looking inside the
+   archive.
+8. **Patchers and tools.** Pip places programs but never runs them, and you
+   should not run them either unless the person asks. Use
+   `target = "game-root"` only for files that belong next to FalloutNV.exe
+   (xNVSE, the 4GB patcher). Use `target = "manual"` with `steps` for
+   everything else. Before you write a step, read what the tool does from its
+   page or source. Say where its output goes, that the person must enable the
+   output mod in MO2, and which game files it changes. The Vanilla BSAs
+   Patcher, for example, replaces two Vorbis DLLs and adds `ogg.dll` in the
+   game folder even when its output goes to an MO2 mod. A file that is not on
+   Nexus (the guide's Stewie Tweaks preset is a GitHub release) gets a `url`
+   entry pointing at the release asset itself, not the releases page. If
+   there is no stable link, use `archive` once the person has downloaded it.
+9. **Check offline, then plan.** Run `pipnv recipe check <recipe>`, then
+   `pipnv plan <recipe>`. Read every warning to the person, with the total
+   download size. Files whose size Nexus does not report show a blank size,
+   and the total leaves them out, so say the total may be low.
+10. **Review with the person before applying.** Show the list: name, why,
+    size, and anything manual. Change it until they are happy. Do not apply
+    without a clear yes.
+11. **Apply.** MO2 must be closed; pipnv refuses otherwise. Run
+    `pipnv apply <recipe> --dry-run` first, then for real. Pass on every manual
+    step and every FOMOD default it reports. A second apply should report
+    everything already up to date. If it does not, find out why.
+12. **Check.** Run `pipnv check`. Fix a missing master by adding the mod that
+    provides it, never by deleting the plugin's master line. Pip ticks the base
+    game and every official DLC plugin it finds, so a MISSING DLC master means
+    that DLC is not installed. INACTIVE MASTER means the master is there but
+    unticked: ask the person whether to tick it in MO2's plugin list. Report
+    anything left.
+13. **Launch from MO2.** Once the 4GB patcher has run, the plain "New Vegas"
+    entry loads xNVSE. Before that, use the NVSE entry (`nvse_loader.exe`).
+    Pip does not write INI settings, so the guide's FalloutCustom.ini block is a
+    manual step in MO2's INI editor. What to expect on first launch:
+    - The ML Utilities Checker (if installed) lists any missing utility or
+      manual step. Once it passes, take it out of the recipe. A save made
+      while it was active then warns that its plugin is missing; that is
+      harmless.
+    - Loading an existing save with newly ticked DLC shows a run of "loaded"
+      and quest popups, one per DLC. That is the DLC, not a broken list.
+    - The pause menu's Mod Configuration button appears only once a mod
+      registers an MCM menu. Its absence alone is not a fault.
 
 ## Rules
 
 - Never invent a Nexus ID, file name or FOMOD option. If you did not see it in
   pipnv output this session, look it up.
 - Never use `--force` unless the person agrees after you explain what it
-  replaces (the old folder goes into Pip's backup, not the bin).
-- Mods pipnv did not install are the person's. Leave them alone; pipnv keeps
-  its own mods in a block at the top of the modlist.
+  replaces. The old folder goes into Pip's backup, not the bin.
+- Mods pipnv did not install are the person's. Leave them alone. Pip keeps
+  its own mods in a block at the top of `modlist.txt` and leaves the rest
+  where they are, including output mods from patchers.
+- Never touch the person's saves or the INIs in My Games.
 - Do not promise a list is crash-free. New Vegas is fragile; say what was
-  checked.
-- Credit the guide and mod authors when you explain choices. Pip only downloads
-  through the person's own Nexus account, the way the Nexus terms allow.
+  checked and what was not.
+- Credit the guide and mod authors when you explain choices. Pip downloads only
+  through the person's own Nexus account, as the Nexus terms allow.
 
 ## Fixing a broken setup
 
-`pipnv check` first. Missing master: find which mod provides it (`pipnv search`)
-and add it. Order problem: re-run `pipnv apply`, which re-sorts plugins by their
-masters. Crashes with a clean check: confirm the 4GB patcher ran, xNVSE is in the
-game folder, and the utilities baseline is installed; then ask for the Crash
-Logger log (in the game folder) and read it before guessing.
+Run `pipnv check` first. For a missing master, find the mod that provides it
+(`pipnv search`) and add it. For an order problem, re-run `pipnv apply`, which
+re-sorts plugins by their masters.
 
-No "Mod Configuration" button in the pause menu is normal when no installed mod
-has a settings menu for MCM.
+A popup at launch naming a missing `.ini` means a settings file was left out:
+find which page ships it and add it to that mod's `files`.
+
+If the game crashes with a clean check, confirm that the 4GB patcher ran,
+xNVSE is in the game folder, and the utilities baseline is installed. Then ask
+for the Crash Logger log (in the game folder) and read it before guessing.
 
 ## Single archives
 
-For something downloaded by hand (not on Nexus, or a patch from a forum):
-`pipnv install <archive> --name "Mod Name" [--choice "Group=Option"]...`.
-It installs one mod without touching the rest of Pip's mods.
+For something downloaded by hand (not on Nexus, or a patch from a forum), run
+`pipnv install <archive> --name "Mod Name" [--choice "Group=Option"]...`. It
+installs one mod without touching the rest of Pip's mods.

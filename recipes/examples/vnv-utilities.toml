@@ -41,14 +41,14 @@ category = "Patchers"
 name = "Vanilla BSAs Patcher"
 nexus = 98738
 target = "manual"
-steps = "Run it once against the game folder, as the mod page describes."
+steps = "In MO2 create an empty mod named Patched BSAs, run the patcher with that folder as Custom output path, then enable it. Its Vorbis upgrade also replaces libvorbis.dll and libvorbisfile.dll and adds ogg.dll in the game folder."
 category = "Patchers"
 
 [[mod]]
 name = "UEESM Fixes"
 nexus = 92289
 target = "manual"
-steps = "Run it once, as the mod page describes."
+steps = "Create an empty folder named Fixed ESMs in MO2's mods folder, run Installer.exe with that folder as Mod folder path, then enable it in MO2."
 category = "Patchers"
 
 [[mod]]
@@ -90,6 +90,7 @@ why = "The guide's recommended JohnnyGuitar settings."
 [[mod]]
 name = "ShowOff xNVSE Plugin"
 nexus = 72541
+files = ["ShowOff xNVSE", "ShowOff INI"]
 category = "Utilities"
 why = "Script functions required by many newer mods."
 
