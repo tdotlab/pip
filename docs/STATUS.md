@@ -54,7 +54,7 @@ MO2 2.5.2 instance that MO2 accepted. The game has not been launched from it.
 - Removing game-folder files when a game-root mod is disabled or leaves the
   recipe (today they stay).
 - Register Pip as a Nexus application, and later its own Nexus login (OAuth),
-  before anyone beyond T and his friend uses it (see DECISIONS).
+  before Pip is shared beyond private testing (see DECISIONS).
 - Check the VNV example against the current guide (order, files, new entries).
 - Later: an installer, a desktop UI, an MCP server over `pip-core`, an embedded
   agent.

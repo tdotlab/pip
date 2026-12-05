@@ -46,7 +46,7 @@ asks for `pipnv auth set`. Proper fix later: Pip's own Nexus SSO/OAuth login.
 
 **Downloads only through the user's own Nexus account.** No scraping, no
 mirroring. Pip identifies itself with `Application-Name: Pip`. Before Pip is
-shared beyond T and his friend it should be registered with Nexus as an
+shared beyond private testing it should be registered with Nexus as an
 application (their API terms ask for that), and later move to their SSO flow
 instead of pasted API keys.
 

@@ -620,7 +620,6 @@ dependencies = [
  "pip-core",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]

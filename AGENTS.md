@@ -10,7 +10,7 @@ library `crates/pip-core` and the CLI `crates/pipnv` (binary `pipnv`).
 ## Commands
 
 If `cargo` is not on PATH, the machine may have a portable toolchain: set
-`CARGO_HOME`, `RUSTUP_HOME` and PATH to it (the project's vault note says where).
+`CARGO_HOME`, `RUSTUP_HOME` and PATH to it.
 
 ```
 cargo test --workspace

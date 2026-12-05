@@ -77,4 +77,4 @@ docs/             architecture, status, decisions
 
 ## License
 
-Not chosen yet.
+MIT. See [LICENSE](LICENSE).
