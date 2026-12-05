@@ -122,10 +122,8 @@ impl DataView {
         }
         base.push(inst.overwrite_dir.clone());
         let mut ticked: HashSet<String> = profile.active_plugins()?.iter().map(|s| s.to_lowercase()).collect();
-        if ticked.is_empty() {
-            // Same assumption `update_plugins` makes when it writes the list.
-            ticked.extend(plugins::BASE_MASTERS.iter().map(|s| s.to_lowercase()));
-        }
+        // `update_plugins` always ticks these.
+        ticked.extend(plugins::BASE_MASTERS.iter().map(|s| s.to_lowercase()));
         Ok(DataView { base, earlier: Vec::new(), ticked })
     }
 
@@ -333,11 +331,17 @@ fn update_plugins(
     let all: Vec<PluginInfo> = infos.values().cloned().collect();
     let full = plugins::order(&all, &preferred);
     let mut active: HashSet<String> = existing_active.iter().map(|s| s.to_lowercase()).collect();
-    if existing_active.is_empty() {
-        for b in plugins::BASE_MASTERS {
-            active.insert(b.to_lowercase());
-        }
+    // The game and its official DLC are always ticked: mods assume the DLC,
+    // and a fresh MO2 profile ticks only FalloutNV.esm.
+    let dlc: Vec<&str> = plugins::BASE_MASTERS[1..]
+        .iter()
+        .copied()
+        .filter(|b| infos.contains_key(&b.to_lowercase()) && !active.contains(&b.to_lowercase()))
+        .collect();
+    if !dlc.is_empty() {
+        report.notes.push(format!("ticked official DLC: {}", dlc.join(", ")));
     }
+    active.extend(plugins::BASE_MASTERS.iter().map(|b| b.to_lowercase()));
     active.extend(pip_plugins);
     let active_in_order: Vec<String> = full.iter().filter(|n| active.contains(&n.to_lowercase())).cloned().collect();
     profile.write_plugins(&active_in_order, &full)?;
@@ -739,7 +743,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let inst = instance(t.path());
         write_plugin(&t.path().join("game/Data/Unticked.esm"), true, &["FalloutNV.esm"]);
-        // A profile nothing has written yet: the base masters count as ticked.
+        // A profile nothing has written yet: the game's own master counts as ticked.
         fs::write(inst.base_dir.join("profiles/Default/plugins.txt"), "").unwrap();
 
         let option = |name: &str, file: &str, state: &str| {
@@ -774,6 +778,28 @@ mod tests {
         }
         let r = apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
         assert_eq!(r.fomod[0].choices[0].selected, vec!["game", "earlier", "unticked", "loose"]);
+    }
+
+    #[test]
+    fn ticks_the_installed_official_dlc() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        for dlc in ["HonestHearts.esm", "DeadMoney.esm"] {
+            write_plugin(&t.path().join("game/Data").join(dlc), true, &["FalloutNV.esm"]);
+        }
+        let a = t.path().join("m.zip");
+        make_zip(&a, &[("New.esp", &plugin_bytes(false, &["FalloutNV.esm", "DeadMoney.esm"]))]);
+        let lock = single_archive_lock(&a, "New", BTreeMap::new(), None).unwrap();
+        let opts = Options { partial: true, ..Default::default() };
+        let rep = apply(&lock, &inst, &FakeRemote::default(), &opts, &|_| {}).unwrap();
+        assert_eq!(
+            inst.profile(None).unwrap().active_plugins().unwrap(),
+            vec!["FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "User.esp", "New.esp"]
+        );
+        assert!(rep.notes.iter().any(|n| n == "ticked official DLC: DeadMoney.esm, HonestHearts.esm"), "{rep:?}");
+        assert!(rep.check.as_ref().unwrap().is_clean(), "{:?}", rep.check);
+        let again = apply(&lock, &inst, &FakeRemote::default(), &opts, &|_| {}).unwrap();
+        assert!(!again.notes.iter().any(|n| n.contains("official DLC")), "{again:?}");
     }
 
     #[test]

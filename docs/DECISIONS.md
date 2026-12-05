@@ -66,6 +66,13 @@ a rebuild decide the same way. Pip ticks every plugin it installs, so those
 count as active. When a group forces a pick with no recommendation, an Optional
 option beats one marked only possibly usable.
 
-**Pip does not tick DLC for the user (yet).** An installed but unticked master
-is reported as INACTIVE MASTER. Whether Pip should tick the official DLC is
-open.
+**Pip ticks the official DLC.** Every apply ticks FalloutNV.esm and each
+official DLC plugin found in the game folder, and names the ones it newly ticked.
+Mods assume the DLC and a fresh MO2 profile ticks only the base game. Other
+plugins the person left unticked stay that way. A DLC unticked on purpose is
+ticked again by the next apply.
+
+**Only the primary file by default, but say what was left.** Many Nexus pages
+carry variants as extra main files, so taking all of them is wrong. Some carry a
+required settings file that way, so `plan` lists the main files it did not take
+when the recipe names none.

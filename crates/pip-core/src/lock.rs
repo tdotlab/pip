@@ -190,7 +190,21 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote) -> Result<Lock
             return Ok(lm); // A tool or patcher: the user downloads it by hand.
         }
         let all = remote.mod_files(id)?;
-        for f in select_files(&all, &m.files)? {
+        let chosen = select_files(&all, &m.files)?;
+        // Without `files` only the primary download is taken, and a settings
+        // file the mod cannot run without is often a second MAIN file.
+        if m.files.is_empty() {
+            let left: Vec<&str> = all
+                .iter()
+                .filter(|f| f.is_main() && !chosen.iter().any(|c| c.file_id == f.file_id))
+                .map(|f| f.name.as_str())
+                .collect();
+            if !left.is_empty() {
+                lm.warnings
+                    .push(format!("other main files not taken: {} (name them in `files` if needed)", left.join(", ")));
+            }
+        }
+        for f in chosen {
             lm.files.push(LockedFile {
                 file_id: Some(f.file_id),
                 display_name: f.name.clone(),
@@ -322,6 +336,35 @@ pub(crate) mod tests {
         fn fetch_url(&self, _url: &str, _dest: &Path, _e: Option<u64>) -> Result<u64> {
             bail!("no network in tests")
         }
+    }
+
+    #[test]
+    fn warns_about_main_files_left_behind() {
+        let t = tempfile::tempdir().unwrap();
+        let mut r = FakeRemote::default();
+        r.add(1, "Tick", vec![(11, "Tick", "a.7z", None), (12, "Tick - INI", "b.7z", None)]);
+        r.files.get_mut(&1).unwrap()[0].is_primary = true;
+        let recipe = t.path().join("pack.toml");
+        let entry = "[pack]
+name = \"P\"
+[[mod]]
+name = \"Tick\"
+nexus = 1
+why = \"x\"
+";
+        std::fs::write(&recipe, entry).unwrap();
+        let (lock, _) = plan(&recipe, &r).unwrap();
+        assert_eq!(lock.mods[0].files.len(), 1);
+        assert!(lock.mods[0].warnings[0].contains("Tick - INI"), "{:?}", lock.mods[0].warnings);
+        std::fs::write(
+            &recipe,
+            format!(
+                "{entry}files = [\"Tick\"]
+"
+            ),
+        )
+        .unwrap();
+        assert!(plan(&recipe, &r).unwrap().0.mods[0].warnings.is_empty(), "a named choice is deliberate");
     }
 
     #[test]

@@ -1,8 +1,8 @@
 # Status
 
-Groundwork, a live run against Nexus, a first apply into a real (throwaway)
-MO2 2.5.2 instance that MO2 accepted, and a first round with real FOMOD
-installers. The game has not been launched from any of it.
+Groundwork, live runs against Nexus, applies into real MO2 2.5.2 instances, a
+first round with real FOMOD installers, and a first launch: New Vegas reached its
+main menu from a Pip-built instance.
 
 ## Verified
 
@@ -46,6 +46,18 @@ installers. The game has not been launched from any of it.
   mod dropped from the recipe was disabled with its folder kept, a plugin with
   unticked DLC masters was reported INACTIVE MASTER, a second apply was a no-op.
 
+- Launch, 2026-12-05, Steam copy with all DLC: the VNV utilities example with
+  xNVSE 6.4.9, MCM and two FOMOD mods, in a global MO2 2.5.2 instance, started
+  with MO2's `run` on `nvse_loader.exe`. xNVSE added nine files to the real game
+  folder and changed none. Pip ticked the nine official DLC plugins, `nvse.log`
+  shows all 14 NVSE plugins loaded, and the game reached the main menu. The VNV
+  ML Utilities Checker passed its ten utility checks; its two failures were the
+  4GB patcher and FalloutCustom.ini, both manual. Saves and INIs under My Games
+  were unchanged (the profile keeps its own).
+- The first of those launches stopped at "NVTF.ini not found": the example
+  recipe took only the primary file of a page with two main files (also true of
+  ITR). The recipe names both now and `plan` warns about main files left behind.
+
 ## Known limits
 
 - FOMOD version requirements (game, script extender, mod manager) are assumed
@@ -56,14 +68,15 @@ installers. The game has not been launched from any of it.
 - Installers see the game, the profile's other enabled mods and the pack's mods
   listed earlier in the recipe, not later ones.
 - C# script installers cannot be run.
+- Pip does not write INI settings, so a guide's INI block is a manual step.
 
 ## Unverified (check before trusting)
 
-- A MO2-made profile with DLC ticked (only a hand-made sandbox instance so far),
-  and an existing profile with the user's own mods (offline tests only).
-- MO2's window has not been opened on the FOMOD test installs.
-- In game: nothing has been launched from an instance Pip built, and xNVSE has
-  not been put into a real game folder.
+- An existing profile with the user's own mods (offline tests only).
+- In game past the main menu: no save was started or loaded, so what the mods do
+  in play (including the MCM menu) has not been seen.
+- The 4GB patcher, BSA patcher, UEESM fixes and FalloutCustom.ini steps have not
+  been carried out.
 - MO2's Category column stays empty for Pip's mods (Pip writes no category).
 - MO2's newer OAuth login (development branch, not released): Pip detects it
   but cannot use it.
@@ -73,9 +86,10 @@ installers. The game has not been launched from any of it.
 
 ## Next
 
-- Install xNVSE into a real game folder and launch the game from MO2.
-- Decide whether Pip should tick the official DLC plugins itself (a fresh MO2
-  profile ticks only FalloutNV.esm).
+- Carry out the manual steps (4GB patcher first), pass the utility checker
+  cleanly and play past the main menu.
+- Decide whether a recipe should be able to set INI values in the profile
+  (FalloutCustom.ini).
 - `pipnv fetch <recipe> [--mod NAME]`: download archives without installing, so
   an agent can inspect FOMOD options before the first apply.
 - Removing game-folder files when a game-root mod is disabled or leaves the

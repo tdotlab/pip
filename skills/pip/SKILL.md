@@ -46,7 +46,9 @@ Nexus ID you looked up this session and a one-line `why` they can read.
 5. **Write the recipe.** One `[[mod]]` per mod, in install order (later wins
    conflicts). Give each a `why`. Use `files = [...]` when a mod has several main
    files or optional files the person needs; leave it out for the primary main
-   file. Use `target = "game-root"` only for things that go next to
+   file. If a mod has other main files you did not name, `plan` warns and lists
+   them: check the mod page, since a settings file the mod cannot run without is
+   often one of them. Use `target = "game-root"` only for things that go next to
    FalloutNV.exe (xNVSE), and `target = "manual"` with `steps` for patchers and
    tools pipnv cannot run.
 6. **FOMOD installers.** Without choices pipnv takes the installer's
@@ -75,9 +77,10 @@ Nexus ID you looked up this session and a one-line `why` they can read.
    `pipnv apply <recipe> --dry-run` first, then for real. Pass on every manual
    step and FOMOD default it reports.
 10. **Check.** `pipnv check`. Fix missing masters by adding the master's mod,
-    never by deleting the plugin's master line. INACTIVE MASTER means the file is
-    there but not ticked, usually DLC on a fresh profile: ask the person to tick
-    it in MO2's plugin list. Report anything left.
+    never by deleting the plugin's master line. Pip ticks the game and its
+    installed DLC itself, so a MISSING DLC master means that DLC is not
+    installed. INACTIVE MASTER means some other plugin is there but not ticked:
+    ask the person whether to tick it in MO2's plugin list. Report anything left.
 
 ## Rules
 

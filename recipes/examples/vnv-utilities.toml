@@ -43,6 +43,12 @@ target = "manual"
 steps = "Run it once, as the mod page describes."
 category = "Patchers"
 
+[[mod]]
+name = "FalloutCustom.ini"
+target = "manual"
+steps = "In MO2 open Tools, INI Editor, FalloutCustom.ini, and paste the block from the guide's Custom INI step (vivanewvegas.moddinglinked.com/utilities.html). Pip does not write INI settings. The guide's block turns fullscreen on."
+category = "Patchers"
+
 # Script extender: goes in the game folder, not in MO2.
 
 [[mod]]
@@ -82,6 +88,7 @@ why = "Script functions required by many newer mods."
 [[mod]]
 name = "New Vegas Tick Fix"
 nexus = 66537
+files = ["NVTF", "NVTF - INI"]
 category = "Utilities"
 why = "Fixes timing, stutter and several engine bugs. One of the biggest stability wins."
 
@@ -106,6 +113,7 @@ why = "Part of the VNV utilities baseline."
 [[mod]]
 name = "ITR"
 nexus = 96922
+files = ["itr nvse", "itr nvse config"]
 category = "Utilities"
 why = "Part of the VNV utilities baseline."
 
@@ -157,4 +165,4 @@ nexus = 79358
 # The VNV guide's shared page holds several MAIN files; take only this one.
 files = ["ML Utilities Checker"]
 category = "Utilities"
-why = "Warns in game when a required utility is missing or out of date."
+why = "Warns in game when a utility or a manual step is missing. Disable it once it passes."
