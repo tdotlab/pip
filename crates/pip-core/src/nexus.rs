@@ -275,6 +275,22 @@ impl Nexus {
     }
 }
 
+/// Nexus puts the file name into download links as it is, spaces and all,
+/// which `ureq` rejects. Percent-encode what a URL cannot carry and leave
+/// everything else, including existing `%XX` escapes, alone.
+fn encode_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for b in url.bytes() {
+        match b {
+            0..=0x20 | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | 0x7f.. => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+            _ => out.push(b as char),
+        }
+    }
+    out
+}
+
 /// Plain download, also used for non-Nexus `url` sources.
 pub fn download(
     agent: &ureq::Agent,
@@ -283,7 +299,7 @@ pub fn download(
     expected: Option<u64>,
     progress: &mut dyn FnMut(u64),
 ) -> Result<u64> {
-    let resp = agent.get(url).call().map_err(|e| explain(e, "download"))?;
+    let resp = agent.get(encode_url(url)).call().map_err(|e| explain(e, "download"))?;
     let (_, body) = resp.into_parts();
     let mut reader = body.into_reader();
     if let Some(parent) = dest.parent() {
@@ -459,6 +475,14 @@ mod tests {
     fn ambiguous_substring_errors() {
         let err = select_files(&files(), &[FileSel::Name("JIP".into())]).unwrap_err().to_string();
         assert!(err.contains("matches several"), "{err}");
+    }
+
+    #[test]
+    fn download_links_with_spaces_become_valid_urls() {
+        let raw = "https://cdn.example/130/58277/JIP LN [x] é-1.7z?md5=a%2Bb&expires=1";
+        let url = encode_url(raw);
+        assert_eq!(url, "https://cdn.example/130/58277/JIP%20LN%20[x]%20%C3%A9-1.7z?md5=a%2Bb&expires=1");
+        assert!(url.parse::<ureq::http::Uri>().is_ok(), "{url}");
     }
 
     #[test]
