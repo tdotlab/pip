@@ -55,7 +55,7 @@
         <span class="lbl">{installLabel}</span>
       </button>
     {:else if pack.proposal}
-      <button class="btn primary" disabled title="Accept or discard Builder's changes first">Builder's changes are waiting</button>
+      <button class="btn primary" onclick={() => (app.builderOpen = true)} title="Accept or discard Builder's changes first">Builder's changes are waiting</button>
     {:else if pending.length}
       <button class="btn primary" onclick={install} title="Download and install into Mod Organizer 2">
         Install {pending.length} {pending.length === 1 ? "mod" : "mods"}

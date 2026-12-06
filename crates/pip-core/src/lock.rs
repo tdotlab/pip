@@ -8,6 +8,7 @@ use crate::nexus::{ModInfo, Nexus, NexusFile, select_files};
 use crate::recipe::{ModEntry, Recipe, Target};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -54,6 +55,24 @@ pub struct LockedFile {
     /// Absolute path for `archive` sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<PathBuf>,
+    /// Expected SHA-256. Required for local archives; optional for remote files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+pub fn archive_sha256(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).with_context(|| format!("opening archive {}", path.display()))?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,7 +161,28 @@ impl Lock {
     /// True when the recipe at `recipe_path` changed since this lock was made.
     pub fn is_stale(&self, recipe_path: &Path) -> Result<bool> {
         let text = std::fs::read_to_string(recipe_path)?;
-        Ok(recipe_hash(&text) != self.recipe_hash)
+        if recipe_hash(&text) != self.recipe_hash {
+            return Ok(true);
+        }
+        for f in self
+            .mods
+            .iter()
+            .filter(|m| m.target != Target::Manual && (m.target != Target::GameRoot || m.enabled))
+            .flat_map(|m| &m.files)
+        {
+            if let Some(path) = &f.local {
+                if f.sha256.is_none() {
+                    return Ok(true);
+                }
+                match std::fs::metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                    Ok(_) if f.sha256.as_ref() != Some(&archive_sha256(path)?) => return Ok(true),
+                    Ok(_) => {}
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn total_download_bytes(&self) -> u64 {
@@ -159,7 +199,54 @@ fn url_file_name(url: &str) -> Option<String> {
     Some(last.to_string())
 }
 
-fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote) -> Result<LockedMod> {
+fn canonicalize_missing(path: &Path) -> Option<PathBuf> {
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    loop {
+        let probe = if cur.as_os_str().is_empty() { Path::new(".") } else { cur };
+        if let Ok(mut out) = probe.canonicalize() {
+            for part in suffix.into_iter().rev() {
+                match part {
+                    std::path::Component::Normal(name) => out.push(name),
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        if !out.pop() {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            return Some(out);
+        }
+        let last = cur.components().next_back()?;
+        suffix.push(last);
+        cur = cur.parent()?;
+    }
+}
+
+fn same_local_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        let mut ac = a.components();
+        let mut bc = b.components();
+        loop {
+            match (ac.next(), bc.next()) {
+                (None, None) => return true,
+                (Some(x), Some(y)) => {
+                    if x.as_os_str().to_string_lossy().to_lowercase() != y.as_os_str().to_string_lossy().to_lowercase()
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    } else {
+        a == b
+    }
+}
+
+fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote, previous: Option<&LockedMod>) -> Result<LockedMod> {
     let mut lm = LockedMod {
         name: m.name.clone(),
         target: m.target,
@@ -213,6 +300,7 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote) -> Result<Lock
                 size: f.exact_size(),
                 url: None,
                 local: None,
+                sha256: None,
             });
         }
     } else if let Some(url) = &m.url {
@@ -226,10 +314,30 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote) -> Result<Lock
             size: None,
             url: Some(url.clone()),
             local: None,
+            sha256: None,
         });
     } else if let Some(a) = &m.archive {
         let p = recipe_dir.join(a);
-        let meta = std::fs::metadata(&p).with_context(|| format!("archive {} not found", p.display()))?;
+        let meta = match std::fs::metadata(&p) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let resolved = canonicalize_missing(&p);
+                let old = previous.and_then(|old| if old.files.len() == 1 { old.files.first() } else { None }).filter(
+                    |file| {
+                        file.sha256.is_some()
+                            && resolved
+                                .as_deref()
+                                .is_some_and(|r| file.local.as_deref().is_some_and(|prev| same_local_path(prev, r)))
+                    },
+                );
+                if let Some(file) = old {
+                    lm.files.push(file.clone());
+                    return Ok(lm);
+                }
+                return Err(e).with_context(|| format!("archive {} not found", p.display()));
+            }
+            Err(e) => return Err(e).with_context(|| format!("archive {} not found", p.display())),
+        };
         let p = p.canonicalize().unwrap_or(p);
         let file_name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         lm.files.push(LockedFile {
@@ -239,6 +347,7 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote) -> Result<Lock
             version: None,
             size: Some(meta.len()),
             url: None,
+            sha256: Some(archive_sha256(&p)?),
             local: Some(p),
         });
     }
@@ -252,10 +361,13 @@ pub fn plan(recipe_path: &Path, remote: &dyn Remote) -> Result<(Lock, Vec<String
     let recipe: Recipe = toml::from_str(&text).with_context(|| format!("parsing {}", recipe_path.display()))?;
     let warnings = recipe.validate()?;
     let dir = recipe_path.parent().unwrap_or(Path::new("."));
+    let previous = Lock::load(&lock_path(recipe_path)).ok();
     let mut mods = Vec::new();
     let mut errors = Vec::new();
     for m in &recipe.mods {
-        match plan_one(m, dir, remote) {
+        let old =
+            previous.as_ref().and_then(|lock| lock.mods.iter().find(|old| old.name.eq_ignore_ascii_case(&m.name)));
+        match plan_one(m, dir, remote, old) {
             Ok(lm) => mods.push(lm),
             Err(e) => errors.push(format!("{} ({}): {e:#}", m.name, m.source_label())),
         }
@@ -407,6 +519,36 @@ why = \"x\"
         assert!(!back.is_stale(&recipe).unwrap());
         std::fs::write(&recipe, "[pack]\nname='t2'\n").unwrap();
         assert!(back.is_stale(&recipe).unwrap());
+    }
+
+    #[test]
+    fn deleted_local_archive_reuses_previous_digest_ignoring_windows_case() {
+        let t = tempfile::tempdir().unwrap();
+        let archives = t.path().join("Archives");
+        std::fs::create_dir(&archives).unwrap();
+        let disk_archive = archives.join("MyMod.zip");
+        std::fs::write(&disk_archive, b"zip-bytes").unwrap();
+        let recipe = t.path().join("pack.toml");
+        let recipe_archive = if cfg!(windows) { "archives/mymod.zip" } else { "Archives/MyMod.zip" };
+        std::fs::write(
+            &recipe,
+            format!("[pack]\nname = \"One\"\n[[mod]]\nname = \"Local\"\narchive = \"{recipe_archive}\"\nwhy = \"x\"\n"),
+        )
+        .unwrap();
+        let (first, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        let old_file = first.mods[0].files[0].clone();
+        first.save(&lock_path(&recipe)).unwrap();
+
+        // Remove both the archive and its directory before replanning after a recipe edit.
+        std::fs::remove_file(&disk_archive).unwrap();
+        std::fs::remove_dir(&archives).unwrap();
+        std::fs::write(
+            &recipe,
+            format!("[pack]\nname = \"Two\"\n[[mod]]\nname = \"Local\"\narchive = \"{recipe_archive}\"\nwhy = \"x\"\n"),
+        )
+        .unwrap();
+        let (second, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        assert_eq!(second.mods[0].files[0], old_file);
     }
 
     #[test]

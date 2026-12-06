@@ -1,9 +1,10 @@
 <script>
   import { tick } from "svelte";
-  import { app, builder, openThread, newThread, send, stop, signIn, cancelSignIn, signOut, welcomeSeen, remember, retryModels, EFFORTS, USAGE_URL } from "./state.svelte.js";
+  import { app, pack, builder, findPendingTurn, openThread, newThread, send, stop, signIn, cancelSignIn, signOut, welcomeSeen, remember, retryModels, EFFORTS, USAGE_URL } from "./state.svelte.js";
   import { openUrl } from "./backend.js";
   import { effortLabel, maskEmail } from "./format.js";
   import Menu from "./Menu.svelte";
+  import Proposal from "./Proposal.svelte";
   import Turn from "./Turn.svelte";
 
   let draft = $state("");
@@ -122,6 +123,10 @@
     <button class="btn quiet small hide" onclick={() => (app.builderOpen = false)} title="Hide Builder">Hide</button>
   </header>
 
+  {#if pack.proposal && !findPendingTurn()}
+    <div class="standalone"><Proposal /></div>
+  {/if}
+
   {#if !builder.ready}
     <div class="center weak">Loading…</div>
   {:else if !ready}
@@ -230,6 +235,7 @@
   .tname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hide, .bar :global(.acct) { color: var(--weak); }
   .bar :global(.acct:hover) { color: var(--strong); }
+  .standalone { padding: 10px 14px 0; flex: none; }
 
   .center { margin: auto; }
   .signin { padding: 28px 22px; display: flex; flex-direction: column; align-items: flex-start; gap: 0; max-width: 46ch; }

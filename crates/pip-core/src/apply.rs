@@ -1,17 +1,19 @@
 //! Installing a lock into an MO2 instance.
 //!
-//! Order of work: download (into MO2's downloads folder, with `.meta`
-//! files), extract into `<instance>/pip/staging`, build each mod folder
+//! Order of work: download into Pip's source-keyed cache, publish a copy to
+//! MO2 downloads, extract into `<instance>/pip/staging`, build each mod folder
 //! there, swap it into `mods/`, then rewrite the profile's modlist and
 //! plugin files after backing them up to `<instance>/pip/backups/<time>`.
 //!
 //! `<instance>/pip/state.json` records what Pip installed, so a second run
 //! skips unchanged mods and Pip never overwrites a folder it did not make
-//! unless forced (and then the old folder goes to the backup).
+//! unless forced (and then the old folder goes to the backup). Replaced
+//! managed folders are kept in `.pip-mod-backups` beside the physical mods
+//! directory. A pending journal prevents silently accepting an interrupted swap.
 
 use crate::fomod::{self, Choice, FileState};
 use crate::layout::{self, Layout};
-use crate::lock::{Lock, LockedMod, Remote};
+use crate::lock::{Lock, LockedFile, LockedMod, Remote};
 use crate::mo2::{self, Instance, ModState, Profile};
 use crate::plugins::{self, CheckReport, PluginInfo};
 use crate::recipe::Target;
@@ -21,6 +23,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(test)]
+thread_local! { static FAIL_AT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") }; }
+
+fn test_failure(point: &str) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_AT.with(|f| f.get() == point) {
+        bail!("injected failure at {point}");
+    }
+    let _ = point;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -57,14 +71,41 @@ impl State {
         inst.pip_dir().join("state.json")
     }
     pub fn load(inst: &Instance) -> Result<State> {
+        let journal = inst.pip_dir().join("pending-mod-install.json");
+        if journal.exists() {
+            bail!(
+                "an interrupted mod installation needs manual recovery; inspect {} and the mod backups before retrying",
+                journal.display()
+            );
+        }
         match fs::read_to_string(State::path(inst)) {
             Ok(t) => serde_json::from_str(&t).context("parsing pip/state.json"),
-            Err(_) => Ok(State::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+            Err(e) => Err(e).context("reading pip/state.json"),
         }
     }
     pub fn save(&self, inst: &Instance) -> Result<()> {
+        use std::io::Write;
         fs::create_dir_all(inst.pip_dir())?;
-        fs::write(State::path(inst), serde_json::to_string_pretty(self)? + "\n")?;
+        let text = serde_json::to_string_pretty(self)? + "\n";
+        let mut n = 0u64;
+        let (path, mut file) = loop {
+            let path = inst.pip_dir().join(format!(".state-{}-{n}.tmp", crate::paths::timestamp()));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => break (path, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let result: Result<()> = file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).map_err(Into::into);
+        drop(file);
+        if let Err(e) = result
+            .and_then(|_| test_failure("state-save"))
+            .and_then(|_| fs::rename(&path, State::path(inst)).map_err(Into::into))
+        {
+            fs::remove_file(&path).ok();
+            return Err(e).context("saving pip/state.json");
+        }
         Ok(())
     }
 }
@@ -159,6 +200,143 @@ impl DataView {
     }
 }
 
+fn cache_path(m: &LockedMod, f: &LockedFile, inst: &Instance) -> Result<PathBuf> {
+    check_mod_folder_name(&f.file_name)?;
+    use sha2::{Digest, Sha256};
+    let source = match (m.nexus_mod, f.file_id, &f.url) {
+        (Some(mid), Some(fid), _) => format!("nexus:{mid}:{fid}"),
+        (_, _, Some(url)) => format!("url:{url}"),
+        _ => bail!("no way to download {}", f.file_name),
+    };
+    let identity = format!("{source}\n{}\n{:?}", f.file_name, f.size);
+    let key: String = Sha256::digest(identity.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    Ok(inst.pip_dir().join("cache").join(key))
+}
+
+/// Whether this exact source has an intact cached archive.
+pub fn archive_cached(m: &LockedMod, f: &LockedFile, inst: &Instance) -> bool {
+    let Ok(cache) = cache_path(m, f, inst) else { return false };
+    cache_valid(f, &cache) || existing_download_matches(f, inst)
+}
+
+fn cache_valid(f: &LockedFile, cache: &Path) -> bool {
+    let dest = cache.join("archive").join(&f.file_name);
+    let have = fs::metadata(&dest).ok().map(|m| m.len());
+    have.is_some()
+        && f.size.is_none_or(|size| have == Some(size))
+        && fs::read_to_string(cache.join("sha256")).ok().is_some_and(|saved| {
+            f.sha256.as_ref().is_none_or(|expected| expected == &saved)
+                && crate::lock::archive_sha256(&dest).ok().as_deref() == Some(saved.as_str())
+        })
+}
+
+fn existing_download_matches(f: &LockedFile, inst: &Instance) -> bool {
+    let Some(expected) = &f.sha256 else { return false };
+    let path = inst.downloads_dir.join(&f.file_name);
+    fs::metadata(&path).ok().is_some_and(|meta| meta.is_file() && f.size.is_none_or(|size| size == meta.len()))
+        && crate::lock::archive_sha256(&path).ok().as_ref() == Some(expected)
+}
+
+// Publish a separate, non-authoritative copy for MO2 and Builder. Never
+// overwrite an existing archive or metadata, even on same-size collisions.
+fn publish_download(m: &LockedMod, f: &LockedFile, inst: &Instance, cache: &Path, archive: &Path) -> Result<()> {
+    let marker = cache.join("published");
+    if let Ok(name) = fs::read_to_string(&marker)
+        && check_mod_folder_name(&name).is_ok()
+    {
+        let prior = inst.downloads_dir.join(name);
+        if prior.is_file() && crate::lock::archive_sha256(&prior)? == crate::lock::archive_sha256(archive)? {
+            if let Some((mid, fid)) = m.nexus_mod.zip(f.file_id) {
+                let mut meta_os = prior.as_os_str().to_owned();
+                meta_os.push(".meta");
+                let meta = PathBuf::from(meta_os);
+                match fs::OpenOptions::new().write(true).create_new(true).open(&meta) {
+                    Ok(file) => {
+                        drop(file);
+                        if let Err(e) = mo2::write_download_meta(
+                            &prior,
+                            mid,
+                            fid,
+                            &f.display_name,
+                            m.nexus_name.as_deref().unwrap_or(&m.name),
+                            f.version.as_deref(),
+                        ) {
+                            fs::remove_file(meta).ok();
+                            return Err(e);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            return Ok(());
+        }
+    }
+    fs::create_dir_all(&inst.downloads_dir)?;
+    let path = Path::new(&f.file_name);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    for n in 0u64.. {
+        let name = if n == 0 { f.file_name.clone() } else { format!("{stem}.pip-{n}{ext}") };
+        let dest = inst.downloads_dir.join(&name);
+        let mut meta_os = dest.as_os_str().to_owned();
+        meta_os.push(".meta");
+        let meta = PathBuf::from(meta_os);
+        let nexus = m.nexus_mod.zip(f.file_id);
+        let reserved_meta = if nexus.is_some() {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&meta) {
+                Ok(file) => {
+                    drop(file);
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            if meta.exists() {
+                continue;
+            }
+            false
+        };
+        let mut output = match fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(file) => file,
+            Err(e) => {
+                if reserved_meta {
+                    fs::remove_file(&meta).ok();
+                }
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(e.into());
+            }
+        };
+        let copied = (|| -> Result<()> {
+            std::io::copy(&mut fs::File::open(archive)?, &mut output)?;
+            drop(output);
+            if let Some((mid, fid)) = nexus {
+                mo2::write_download_meta(
+                    &dest,
+                    mid,
+                    fid,
+                    &f.display_name,
+                    m.nexus_name.as_deref().unwrap_or(&m.name),
+                    f.version.as_deref(),
+                )?;
+            }
+            fs::write(&marker, name)?;
+            Ok(())
+        })();
+        if copied.is_err() {
+            fs::remove_file(&dest).ok();
+            if reserved_meta {
+                fs::remove_file(&meta).ok();
+            }
+        }
+        return copied;
+    }
+    unreachable!()
+}
+
 /// Make sure every archive of `m` is on disk; returns their paths.
 fn fetch(
     m: &LockedMod,
@@ -176,53 +354,190 @@ fn fetch(
             out.push(local.clone());
             continue;
         }
-        crate::paths::check_relative(&f.file_name)?;
-        let dest = inst.downloads_dir.join(&f.file_name);
-        let have = fs::metadata(&dest).ok().map(|m| m.len());
-        let fresh = match (have, f.size) {
-            (Some(h), Some(s)) => h == s,
-            (Some(_), None) => true,
-            _ => false,
-        };
+        let cache = cache_path(m, f, inst)?;
+        let dest = cache.join("archive").join(&f.file_name);
+        let digest = cache.join("sha256");
+        let fresh = cache_valid(f, &cache);
         if !fresh {
-            log(&format!(
-                "downloading {} ({})",
-                f.file_name,
-                f.size.map(human).unwrap_or_else(|| "size unknown".into())
-            ));
-            match (m.nexus_mod, f.file_id, &f.url) {
-                (Some(mid), Some(fid), _) => {
-                    remote.fetch_nexus(mid, fid, &dest, f.size)?;
-                    mo2::write_download_meta(
-                        &dest,
-                        mid,
-                        fid,
-                        &f.display_name,
-                        m.nexus_name.as_deref().unwrap_or(&m.name),
-                        f.version.as_deref(),
-                    )?;
-                }
-                (_, _, Some(url)) => {
-                    remote.fetch_url(url, &dest, f.size)?;
-                }
-                _ => bail!("no way to download {}", f.file_name),
+            let reuse = existing_download_matches(f, inst);
+            if !reuse {
+                log(&format!(
+                    "downloading {} ({})",
+                    f.file_name,
+                    f.size.map(human).unwrap_or_else(|| "size unknown".into())
+                ));
             }
-            report.downloaded.push(f.file_name.clone());
+            fs::create_dir_all(&cache)?;
+            // Never trust an interrupted or failed download as a cache hit.
+            fs::remove_file(&digest).ok();
+            let pending = cache.join("pending");
+            if pending.exists() {
+                fs::remove_dir_all(&pending)?;
+            }
+            fs::create_dir_all(&pending)?;
+            let temp = pending.join(&f.file_name);
+            let downloaded = if reuse {
+                fs::copy(inst.downloads_dir.join(&f.file_name), &temp).map_err(Into::into)
+            } else {
+                match (m.nexus_mod, f.file_id, &f.url) {
+                    (Some(mid), Some(fid), _) => remote.fetch_nexus(mid, fid, &temp, f.size),
+                    (_, _, Some(url)) => remote.fetch_url(url, &temp, f.size),
+                    _ => unreachable!(),
+                }
+            };
+            if let Err(e) = downloaded {
+                fs::remove_dir_all(&pending).ok();
+                return Err(e);
+            }
+            let size = fs::metadata(&temp)?.len();
+            if f.size.is_some_and(|expected| size != expected) {
+                fs::remove_dir_all(&pending).ok();
+                bail!("downloaded {} has unexpected size", f.file_name);
+            }
+            let hash = crate::lock::archive_sha256(&temp)?;
+            if f.sha256.as_ref().is_some_and(|expected| expected != &hash) {
+                fs::remove_dir_all(&pending).ok();
+                bail!("archive {} has an unexpected digest", f.file_name);
+            }
+            fs::create_dir_all(dest.parent().unwrap())?;
+            if dest.exists() {
+                fs::remove_file(&dest)?;
+            }
+            fs::rename(&temp, &dest)?;
+            if let (Some(mid), Some(fid)) = (m.nexus_mod, f.file_id) {
+                mo2::write_download_meta(
+                    &dest,
+                    mid,
+                    fid,
+                    &f.display_name,
+                    m.nexus_name.as_deref().unwrap_or(&m.name),
+                    f.version.as_deref(),
+                )?;
+            }
+            fs::write(&digest, hash)?;
+            fs::remove_dir_all(&pending).ok();
+            if !reuse {
+                report.downloaded.push(f.file_name.clone());
+            }
         }
+        publish_download(m, f, inst, &cache, &dest)?;
         out.push(dest);
     }
     Ok(out)
 }
 
-fn replace_dir(staged: &Path, target: &Path) -> Result<()> {
-    if target.exists() {
-        fs::remove_dir_all(target).with_context(|| format!("removing old {}", target.display()))?;
+#[derive(Debug)]
+struct SwapError {
+    needs_recovery: bool,
+    err: anyhow::Error,
+}
+
+impl From<anyhow::Error> for SwapError {
+    fn from(err: anyhow::Error) -> Self {
+        Self { needs_recovery: false, err }
     }
-    if fs::rename(staged, target).is_err() {
-        crate::paths::copy_merge(staged, target)?;
-        fs::remove_dir_all(staged)?;
+}
+
+impl From<std::io::Error> for SwapError {
+    fn from(err: std::io::Error) -> Self {
+        Self { needs_recovery: false, err: err.into() }
     }
-    Ok(())
+}
+
+fn replace_dir(staged: &Path, target: &Path) -> Result<Option<PathBuf>, SwapError> {
+    let parent = target.parent().ok_or_else(|| anyhow!("mod folder has no parent"))?;
+    fs::create_dir_all(parent)?;
+    // Prepare a complete copy on the target volume before moving the old mod.
+    let mut n = 0u64;
+    let candidate = loop {
+        let p = parent.join(format!(".pip-new-{}-{n}", crate::paths::timestamp()));
+        match fs::create_dir(&p) {
+            Ok(()) => break p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if let Err(e) = test_failure("candidate-copy").and_then(|_| crate::paths::copy_merge(staged, &candidate)) {
+        fs::remove_dir_all(&candidate).ok();
+        return Err(e.into());
+    }
+    let had_target = fs::symlink_metadata(target).is_ok();
+    if !had_target {
+        if let Err(e) = test_failure("final-rename").and_then(|_| fs::rename(&candidate, target).map_err(Into::into)) {
+            fs::remove_dir_all(&candidate).ok();
+            return Err(SwapError {
+                needs_recovery: false,
+                err: e.context(format!("installing {}", target.display())),
+            });
+        }
+        return Ok(None);
+    }
+    let physical_parent = match fs::canonicalize(parent) {
+        Ok(path) => path,
+        Err(e) => {
+            fs::remove_dir_all(&candidate).ok();
+            return Err(e.into());
+        }
+    };
+    let Some(backup_parent) = physical_parent.parent() else {
+        fs::remove_dir_all(&candidate).ok();
+        return Err(anyhow!("mods directory has no same-volume parent for backups").into());
+    };
+    let backup_root = backup_parent.join(".pip-mod-backups");
+    if let Err(e) = fs::create_dir_all(&backup_root) {
+        fs::remove_dir_all(&candidate).ok();
+        return Err(e.into());
+    }
+    match fs::canonicalize(&backup_root) {
+        Ok(path) if !path.starts_with(&physical_parent) => {}
+        Ok(_) => {
+            fs::remove_dir_all(&candidate).ok();
+            return Err(anyhow!("backup directory resolves inside the mods directory").into());
+        }
+        Err(e) => {
+            fs::remove_dir_all(&candidate).ok();
+            return Err(e.into());
+        }
+    }
+    let backup = loop {
+        let p = backup_root.join(format!(
+            "{}-{}-{n}",
+            target.file_name().unwrap().to_string_lossy(),
+            crate::paths::timestamp()
+        ));
+        if !p.exists() {
+            break p;
+        }
+        n += 1;
+    };
+    if let Err(e) = fs::rename(target, &backup) {
+        fs::remove_dir_all(&candidate).ok();
+        return Err(SwapError {
+            needs_recovery: false,
+            err: anyhow::Error::from(e).context(format!("backing up {}", target.display())),
+        });
+    }
+    if let Err(e) = test_failure("final-rename")
+        .and_then(|_| test_failure("rename-and-rollback"))
+        .and_then(|_| fs::rename(&candidate, target).map_err(Into::into))
+    {
+        fs::remove_dir_all(&candidate).ok();
+        if let Err(rollback) =
+            test_failure("rename-and-rollback").and_then(|_| fs::rename(&backup, target).map_err(Into::into))
+        {
+            return Err(SwapError {
+                needs_recovery: true,
+                err: anyhow!(
+                    "installing {} failed: {e}; restoring failed: {rollback}; old folder remains at {}",
+                    target.display(),
+                    backup.display()
+                ),
+            });
+        }
+        return Err(SwapError { needs_recovery: false, err: e.context(format!("installing {}", target.display())) });
+    }
+    // Keep the backup: managed folders can contain files the user added.
+    Ok(Some(backup))
 }
 
 fn install_data_mod(
@@ -407,6 +722,7 @@ fn writable(inst: &Instance, opts: &Options) -> Result<()> {
 /// Repair the load order without installing or switching any mod: masters go
 /// first, the official DLC is ticked, and the plugin files are dated to match.
 pub fn fix_order(inst: &Instance, opts: &Options) -> Result<Report> {
+    State::load(inst)?;
     writable(inst, opts)?;
     let profile = inst.profile(opts.profile.as_deref())?;
     let mut report = Report { dry_run: opts.dry_run, profile: profile.name.clone(), ..Default::default() };
@@ -473,14 +789,56 @@ fn update_plugins(
     Ok(())
 }
 
+fn check_mod_folder_name(name: &str) -> Result<()> {
+    if name.trim().is_empty()
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control())
+    {
+        bail!("{name:?} cannot be a mod folder name");
+    }
+    Ok(())
+}
+
 pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, log: &dyn Fn(&str)) -> Result<Report> {
+    let journal = inst.pip_dir().join("pending-mod-install.json");
+    let state = State::load(inst)?;
+    for m in &lock.mods {
+        check_mod_folder_name(&m.name)?;
+        if let Some(subdir) = &m.subdir {
+            crate::paths::check_relative(subdir)?;
+        }
+        if m.target == Target::Manual || (m.target == Target::GameRoot && !m.enabled) {
+            continue;
+        }
+        for f in &m.files {
+            if f.local.is_none() {
+                check_mod_folder_name(&f.file_name)?;
+            }
+        }
+        let current = state.mods.get(&m.name.to_lowercase()).is_some_and(|r| r.fingerprint == m.fingerprint())
+            && (m.target == Target::GameRoot || inst.mods_dir.join(&m.name).is_dir());
+        for f in &m.files {
+            if let Some(path) = &f.local {
+                if current
+                    && f.sha256.is_some()
+                    && matches!(fs::metadata(path), Err(ref e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                let actual = crate::lock::archive_sha256(path)?;
+                if f.sha256.as_deref() != Some(actual.as_str()) {
+                    bail!("local archive {} changed or has no digest; plan the pack again", path.display());
+                }
+            }
+        }
+    }
     writable(inst, opts)?;
     let profile = inst.profile(opts.profile.as_deref())?;
     let mut report = Report { dry_run: opts.dry_run, profile: profile.name.clone(), ..Default::default() };
-    if lock.mods.iter().any(|m| m.target == Target::GameRoot) && inst.game_path.is_none() {
+    if lock.mods.iter().any(|m| m.target == Target::GameRoot && m.enabled) && inst.game_path.is_none() {
         bail!("this pack installs into the game folder, but the instance has no gamePath");
     }
-    let mut state = State::load(inst)?;
+    let mut state = state;
     let backup = new_backup_dir(inst);
     let staging_root = inst.pip_dir().join("staging");
     let in_lock: HashSet<String> = lock.mods.iter().map(|m| m.name.to_lowercase()).collect();
@@ -525,6 +883,17 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
         let mod_dir = inst.mods_dir.join(&m.name);
         let up_to_date = rec.is_some_and(|r| r.fingerprint == fp) && (m.target == Target::GameRoot || mod_dir.is_dir());
         if up_to_date {
+            if !opts.dry_run {
+                for f in &m.files {
+                    if f.local.is_none()
+                        && let Ok(cache) = cache_path(m, f, inst)
+                        && cache_valid(f, &cache)
+                    {
+                        let archive = cache.join("archive").join(&f.file_name);
+                        publish_download(m, f, inst, &cache, &archive)?;
+                    }
+                }
+            }
             report.up_to_date.push(m.name.clone());
             continue;
         }
@@ -557,27 +926,63 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
             Target::Data => {
                 let out = install_data_mod(m, &archives, &staging, &view, &mut report)
                     .with_context(|| format!("installing {}", m.name))?;
-                if foreign {
-                    let b = backup.join("mods").join(&m.name);
-                    fs::create_dir_all(b.parent().unwrap())?;
-                    fs::rename(&mod_dir, &b).with_context(|| format!("moving old mods\\{} to the backup", m.name))?;
-                    report.notes.push(format!("{}: previous folder moved to {}", m.name, b.display()));
-                }
-                fs::create_dir_all(&inst.mods_dir)?;
-                replace_dir(&out, &mod_dir)?;
                 let ids: Vec<(u64, u64)> = m.files.iter().filter_map(|f| Some((m.nexus_mod?, f.file_id?))).collect();
                 mo2::write_mod_meta(
-                    &mod_dir,
+                    &out,
                     m.nexus_mod,
                     m.version.as_deref(),
                     &ids,
                     m.files.first().map(|f| f.file_name.as_str()),
                     m.why.as_deref(),
                 )?;
+                fs::create_dir_all(&inst.mods_dir)?;
+                fs::create_dir_all(inst.pip_dir())?;
+                let physical_mods = fs::canonicalize(&inst.mods_dir)?;
+                let backup_root = physical_mods.parent().map(|p| p.join(".pip-mod-backups"));
+                let journal_data = serde_json::json!({"target": mod_dir, "backup_root": backup_root,
+                    "previous_fingerprint": rec.map(|r| &r.fingerprint), "new_fingerprint": fp,
+                    "instructions": "Inspect the target and backup root. Restore the previous folder to match state.json, or reconcile state manually; then remove this journal."});
+                {
+                    use std::io::Write;
+                    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&journal)?;
+                    file.write_all(serde_json::to_string_pretty(&journal_data)?.as_bytes())?;
+                    file.sync_all()?;
+                }
+                let replaced = match replace_dir(&out, &mod_dir) {
+                    Ok(replaced) => replaced,
+                    Err(e) => {
+                        if !e.needs_recovery {
+                            fs::remove_file(&journal).ok();
+                            return Err(e.err);
+                        }
+                        return Err(e
+                            .err
+                            .context(format!("replacement failed; if needed inspect {}", journal.display())));
+                    }
+                };
+                test_failure("simulated-crash")?;
                 state.mods.insert(
                     key,
                     ModRecord { name: m.name.clone(), fingerprint: fp, target: m.target, root_files: vec![] },
                 );
+                let saved =
+                    test_failure("after-swap").and_then(|_| test_failure("before-save")).and_then(|_| state.save(inst));
+                if let Err(e) = saved {
+                    let restore = fs::remove_dir_all(&mod_dir)
+                        .and_then(|_| if let Some(ref old) = replaced { fs::rename(old, &mod_dir) } else { Ok(()) });
+                    if let Err(rollback) = restore {
+                        bail!(
+                            "{e:#}; rollback failed: {rollback}; previous folder: {}; repair before retrying",
+                            replaced.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into())
+                        );
+                    }
+                    fs::remove_file(&journal).context("clearing completed rollback journal")?;
+                    return Err(e);
+                }
+                fs::remove_file(&journal).context("clearing completed install journal")?;
+                if foreign && let Some(b) = replaced {
+                    report.notes.push(format!("{}: previous folder moved to {}", m.name, b.display()));
+                }
             }
             Target::GameRoot => {
                 let game = inst.game_path.clone().unwrap();
@@ -594,7 +999,9 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
         fs::remove_dir_all(&staging).ok();
         report.installed.push(m.name.clone());
         // Save after every mod so an interrupted run resumes cleanly.
-        state.save(inst)?;
+        if m.target != Target::Data {
+            state.save(inst)?;
+        }
     }
 
     if opts.dry_run {
@@ -636,6 +1043,7 @@ pub struct HealthReport {
 
 /// Read-only check of an instance: plugin masters and order, xNVSE.
 pub fn health(inst: &Instance, profile: Option<&str>) -> Result<HealthReport> {
+    State::load(inst)?;
     let profile = inst.profile(profile)?;
     let modlist = profile.modlist()?;
     let (infos, bad) = collect_plugins(inst, &modlist);
@@ -663,8 +1071,9 @@ pub fn single_archive_lock(
     fomod: BTreeMap<String, Vec<String>>,
     subdir: Option<String>,
 ) -> Result<Lock> {
-    if name.trim().is_empty() || name.chars().any(|c| "<>:\"/\\|?*".contains(c)) {
-        bail!("\"{name}\" cannot be a mod folder name");
+    check_mod_folder_name(name)?;
+    if let Some(ref s) = subdir {
+        crate::paths::check_relative(s)?;
     }
     let meta = fs::metadata(archive).map_err(|_| anyhow!("{} not found", archive.display()))?;
     let p = archive.canonicalize()?;
@@ -689,6 +1098,7 @@ pub fn single_archive_lock(
                 version: None,
                 size: Some(meta.len()),
                 url: None,
+                sha256: Some(crate::lock::archive_sha256(&p)?),
                 local: Some(p),
             }],
             subdir,
@@ -735,6 +1145,371 @@ pub(crate) mod tests {
         )
         .unwrap();
         Instance::open(&inst).unwrap()
+    }
+
+    #[test]
+    fn url_cache_separates_unknown_size_sources() {
+        struct UrlRemote(std::cell::RefCell<Vec<String>>);
+        impl Remote for UrlRemote {
+            fn mod_info(&self, _: u64) -> Result<crate::nexus::ModInfo> {
+                bail!("not used")
+            }
+            fn mod_files(&self, _: u64) -> Result<Vec<crate::nexus::NexusFile>> {
+                bail!("not used")
+            }
+            fn fetch_nexus(&self, _: u64, _: u64, _: &Path, _: Option<u64>) -> Result<u64> {
+                bail!("not used")
+            }
+            fn fetch_url(&self, url: &str, dest: &Path, _: Option<u64>) -> Result<u64> {
+                self.0.borrow_mut().push(url.to_owned());
+                let data = if url.contains("one.example") { b"first" } else { b"other" };
+                fs::write(dest, data)?;
+                Ok(data.len() as u64)
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let recipe = t.path().join("p.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\nurl='https://one.example/same.zip'\n[[mod]]\nname='B'\nurl='https://two.example/same.zip'\n").unwrap();
+        let remote = UrlRemote(Default::default());
+        let (lock, _) = plan(&recipe, &remote).unwrap();
+        let mut report = Report::default();
+        for (m, expected) in lock.mods.iter().zip([b"first", b"other"]) {
+            let paths = fetch(m, &inst, &remote, &mut report, &|_| {}).unwrap();
+            assert_eq!(fs::read(&paths[0]).unwrap(), expected);
+        }
+        assert_eq!(remote.0.borrow().len(), 2);
+    }
+
+    #[test]
+    fn up_to_date_mod_republishes_its_existing_cache() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let archive = t.path().join("m.zip");
+        make_zip(&archive, &[("file.txt", b"data")]);
+        let mut remote = FakeRemote::default();
+        remote.add(1, "A", vec![(11, "A", "m.zip", Some(archive))]);
+        let recipe = t.path().join("p.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\nnexus=1\n").unwrap();
+        let (lock, _) = plan(&recipe, &remote).unwrap();
+        apply(&lock, &inst, &remote, &Options::default(), &|_| {}).unwrap();
+        fs::remove_dir_all(&inst.downloads_dir).unwrap();
+        let report = apply(&lock, &inst, &remote, &Options::default(), &|_| {}).unwrap();
+        assert_eq!(report.up_to_date, vec!["A"]);
+        assert!(inst.downloads_dir.join("m.zip").is_file());
+        assert!(inst.downloads_dir.join("m.zip.meta").is_file());
+        assert_eq!(*remote.fetched.borrow(), vec![11]);
+    }
+
+    #[test]
+    fn existing_download_with_locked_digest_can_be_reused() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        fs::create_dir_all(&inst.downloads_dir).unwrap();
+        let existing = inst.downloads_dir.join("same.zip");
+        fs::write(&existing, b"first").unwrap();
+        let a = t.path().join("a.zip");
+        fs::write(&a, b"first").unwrap();
+        let mut remote = FakeRemote::default();
+        remote.add(1, "A", vec![(11, "A", "same.zip", Some(a))]);
+        let recipe = t.path().join("p.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\nnexus=1\n").unwrap();
+        let (mut lock, _) = plan(&recipe, &remote).unwrap();
+        lock.mods[0].files[0].sha256 = Some(crate::lock::archive_sha256(&existing).unwrap());
+        assert!(archive_cached(&lock.mods[0], &lock.mods[0].files[0], &inst));
+        let mut report = Report::default();
+        let result = fetch(&lock.mods[0], &inst, &remote, &mut report, &|_| {}).unwrap();
+        assert_eq!(fs::read(&result[0]).unwrap(), b"first");
+        assert!(remote.fetched.borrow().is_empty());
+    }
+
+    #[test]
+    fn downloads_are_visible_without_overwriting_foreign_collisions() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        fs::create_dir_all(&inst.downloads_dir).unwrap();
+        fs::write(inst.downloads_dir.join("same.zip"), b"other").unwrap();
+        fs::write(inst.downloads_dir.join("same.zip.meta"), b"foreign").unwrap();
+        let a = t.path().join("a.zip");
+        fs::write(&a, b"first").unwrap();
+        let mut remote = FakeRemote::default();
+        remote.add(1, "A", vec![(11, "A", "same.zip", Some(a))]);
+        let recipe = t.path().join("p.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\nnexus=1\n").unwrap();
+        let (lock, _) = plan(&recipe, &remote).unwrap();
+        let mut report = Report::default();
+        fetch(&lock.mods[0], &inst, &remote, &mut report, &|_| {}).unwrap();
+        assert_eq!(fs::read(inst.downloads_dir.join("same.zip")).unwrap(), b"other");
+        assert_eq!(fs::read(inst.downloads_dir.join("same.zip.meta")).unwrap(), b"foreign");
+        let archives: Vec<_> = fs::read_dir(&inst.downloads_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "zip"))
+            .collect();
+        assert_eq!(archives.len(), 2);
+        let published = archives.iter().find(|p| fs::read(p).unwrap() == b"first").unwrap();
+        let published_meta = PathBuf::from(format!("{}.meta", published.display()));
+        assert!(published_meta.is_file());
+        fs::remove_file(&published_meta).unwrap();
+        fetch(&lock.mods[0], &inst, &remote, &mut report, &|_| {}).unwrap();
+        assert!(published_meta.is_file());
+        assert_eq!(fs::read_dir(&inst.downloads_dir).unwrap().count(), 4);
+        assert_eq!(*remote.fetched.borrow(), vec![11]);
+    }
+
+    #[test]
+    fn cached_archive_same_size_tampering_is_detected() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("a.zip");
+        fs::write(&a, b"first").unwrap();
+        let mut remote = FakeRemote::default();
+        remote.add(1, "A", vec![(11, "A", "same.zip", Some(a))]);
+        let recipe = t.path().join("p.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\nnexus=1\n").unwrap();
+        let (lock, _) = plan(&recipe, &remote).unwrap();
+        let mut report = Report::default();
+        let first = fetch(&lock.mods[0], &inst, &remote, &mut report, &|_| {}).unwrap();
+        fs::write(&first[0], b"other").unwrap();
+        let second = fetch(&lock.mods[0], &inst, &remote, &mut report, &|_| {}).unwrap();
+        assert_eq!(fs::read(&second[0]).unwrap(), b"first");
+        assert_eq!(*remote.fetched.borrow(), vec![11, 11]);
+    }
+
+    #[test]
+    fn cached_archives_are_not_reused_for_a_different_source() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("a.zip");
+        let b = t.path().join("b.zip");
+        fs::write(&a, b"first").unwrap();
+        fs::write(&b, b"other").unwrap();
+        let mut remote = FakeRemote::default();
+        remote.add(1, "A", vec![(11, "A", "same.zip", Some(a))]);
+        remote.add(2, "B", vec![(22, "B", "same.zip", Some(b))]);
+        let recipe = t.path().join("p.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\nnexus=1\n[[mod]]\nname='B'\nnexus=2\n").unwrap();
+        let (lock, _) = plan(&recipe, &remote).unwrap();
+        let mut report = Report::default();
+        let first = fetch(&lock.mods[0], &inst, &remote, &mut report, &|_| {}).unwrap();
+        assert_eq!(fs::read(&first[0]).unwrap(), b"first");
+        let second = fetch(&lock.mods[1], &inst, &remote, &mut report, &|_| {}).unwrap();
+        assert_eq!(fs::read(&second[0]).unwrap(), b"other");
+        assert_eq!(*remote.fetched.borrow(), vec![11, 22]);
+    }
+
+    #[test]
+    fn replanning_local_archive_records_digest_and_staleness() {
+        let t = tempfile::tempdir().unwrap();
+        let archive = t.path().join("local.zip");
+        fs::write(&archive, b"first").unwrap();
+        let recipe = t.path().join("p.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\narchive='local.zip'\n").unwrap();
+        let (lock, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        assert!(!lock.is_stale(&recipe).unwrap());
+        fs::write(&archive, b"other").unwrap();
+        assert!(lock.is_stale(&recipe).unwrap());
+        let (next, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        assert_ne!(lock.mods[0].fingerprint(), next.mods[0].fingerprint());
+        let mut legacy = next;
+        legacy.mods[0].files[0].sha256 = None;
+        assert!(legacy.is_stale(&recipe).unwrap());
+    }
+
+    #[test]
+    fn replan_can_retain_a_missing_local_archive_for_unrelated_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("local.zip");
+        make_zip(&a, &[("file.txt", b"local")]);
+        let recipe = t.path().join("p.toml");
+        let text = "[pack]\nname='P'\n[[mod]]\nname='A'\narchive='local.zip'\n[[mod]]\nname='B'\ntarget='manual'\nsteps='Do it'\n";
+        fs::write(&recipe, text).unwrap();
+        let (lock, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        lock.save(&crate::lock::lock_path(&recipe)).unwrap();
+        apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        fs::remove_file(&a).unwrap();
+        crate::recipe::set_enabled(&recipe, "B", false).unwrap();
+        let (next, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        let report = apply(&next, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        assert_eq!(report.up_to_date, vec!["A"]);
+    }
+
+    #[test]
+    fn missing_local_archive_does_not_block_an_already_installed_mod() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let archive = t.path().join("local.zip");
+        make_zip(&archive, &[("file.txt", b"original")]);
+        let recipe = t.path().join("p.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\narchive='local.zip'\n").unwrap();
+        let (lock, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        fs::remove_file(&archive).unwrap();
+        assert!(!lock.is_stale(&recipe).unwrap());
+        let report = apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        assert_eq!(report.up_to_date, vec!["A"]);
+        fs::remove_dir_all(inst.mods_dir.join("A")).unwrap();
+        assert!(apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).is_err());
+    }
+
+    #[test]
+    fn installed_mod_does_not_hide_a_same_size_local_change() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let archive = t.path().join("local.zip");
+        make_zip(&archive, &[("file.txt", b"original")]);
+        let lock = single_archive_lock(&archive, "A", BTreeMap::new(), None).unwrap();
+        apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        let mut bytes = fs::read(&archive).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&archive, bytes).unwrap();
+        let result = apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {});
+        assert!(result.is_err());
+        assert_eq!(fs::read(inst.mods_dir.join("A/file.txt")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn changed_local_archive_same_size_changes_fingerprint() {
+        let t = tempfile::tempdir().unwrap();
+        let archive = t.path().join("test.zip");
+        fs::write(&archive, b"first").unwrap();
+        let first = single_archive_lock(&archive, "Mod", BTreeMap::new(), None).unwrap();
+        fs::write(&archive, b"other").unwrap();
+        let second = single_archive_lock(&archive, "Mod", BTreeMap::new(), None).unwrap();
+        assert_ne!(first.mods[0].fingerprint(), second.mods[0].fingerprint());
+    }
+
+    #[test]
+    fn changed_local_archive_is_rejected_even_before_up_to_date_check() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let archive = t.path().join("test.zip");
+        fs::write(&archive, b"first").unwrap();
+        let lock = single_archive_lock(&archive, "Mod", BTreeMap::new(), None).unwrap();
+        fs::write(&archive, b"other").unwrap();
+        let result =
+            apply(&lock, &inst, &FakeRemote::default(), &Options { dry_run: true, ..Default::default() }, &|_| {});
+        assert!(result.is_err(), "modified local archive accepted");
+    }
+
+    #[test]
+    fn new_mod_does_not_require_any_backup_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let mods = t.path().join("mods");
+        fs::create_dir(&mods).unwrap();
+        fs::write(t.path().join(".pip-mod-backups"), b"not a directory").unwrap();
+        let staged = t.path().join("staged");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("new.txt"), b"new").unwrap();
+        replace_dir(&staged, &mods.join("New")).unwrap();
+        assert_eq!(fs::read(mods.join("New/new.txt")).unwrap(), b"new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacement_uses_physical_mods_parent_for_junction_backups() {
+        let t = tempfile::tempdir().unwrap();
+        let physical_parent = t.path().join("external");
+        let physical_mods = physical_parent.join("mods");
+        fs::create_dir_all(physical_mods.join("Example")).unwrap();
+        fs::write(physical_mods.join("Example/old.txt"), b"old").unwrap();
+        let junction = t.path().join("mods-link");
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&physical_mods)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let staged = t.path().join("staged");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("new.txt"), b"new").unwrap();
+        replace_dir(&staged, &junction.join("Example")).unwrap();
+        assert!(physical_mods.join("Example/new.txt").is_file());
+        assert!(!t.path().join(".pip-mod-backups").exists());
+        assert!(physical_parent.join(".pip-mod-backups").is_dir());
+        assert_eq!(fs::read_dir(&physical_mods).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backup_directory_junction_inside_mods_is_rejected() {
+        let t = tempfile::tempdir().unwrap();
+        let mods = t.path().join("mods");
+        let target = mods.join("Example");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old.txt"), b"old").unwrap();
+        let exposed = mods.join("visible-backups");
+        fs::create_dir(&exposed).unwrap();
+        let junction = t.path().join(".pip-mod-backups");
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&exposed)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let staged = t.path().join("staged");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("new.txt"), b"new").unwrap();
+        assert!(replace_dir(&staged, &target).is_err());
+        assert!(target.join("old.txt").is_file());
+        assert_eq!(fs::read_dir(exposed).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn replaced_mod_backup_is_outside_mo2_mods_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let mods = t.path().join("mods");
+        let target = mods.join("Example");
+        let staged = t.path().join("staged");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir(&staged).unwrap();
+        fs::write(target.join("old.txt"), b"old").unwrap();
+        fs::write(staged.join("new.txt"), b"new").unwrap();
+        replace_dir(&staged, &target).unwrap();
+        assert_eq!(fs::read(target.join("new.txt")).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&mods).unwrap().count(), 1, "backup must not appear as an MO2 mod");
+        let backup = fs::read_dir(t.path().join(".pip-mod-backups")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read(backup.join("old.txt")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn failed_directory_replacement_preserves_previous_mod() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("existing");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("user-data.txt"), b"keep me").unwrap();
+        assert!(replace_dir(&t.path().join("missing-staged"), &target).is_err());
+        assert_eq!(fs::read(target.join("user-data.txt")).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn single_archive_rejects_dot_folder_names() {
+        let t = tempfile::tempdir().unwrap();
+        let archive = t.path().join("test.zip");
+        make_zip(&archive, &[("ok.txt", b"ok")]);
+        for name in [".", ".."] {
+            assert!(single_archive_lock(&archive, name, BTreeMap::new(), None).is_err(), "accepted {name:?}");
+        }
+        assert!(single_archive_lock(&archive, "Safe Name (1.0)", BTreeMap::new(), None).is_ok());
+    }
+
+    #[test]
+    fn apply_rejects_untrusted_mod_folder_names_before_writing() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let archive = t.path().join("test.zip");
+        make_zip(&archive, &[("ok.txt", b"ok")]);
+        let mut lock = single_archive_lock(&archive, "Safe Name (1.0)", BTreeMap::new(), None).unwrap();
+        for name in ["..", ".", "../escape", "nested/name", "C:\\escape", "\\\\server\\share", "/absolute"] {
+            lock.mods[0].name = name.into();
+            let result =
+                apply(&lock, &inst, &FakeRemote::default(), &Options { dry_run: true, ..Default::default() }, &|_| {});
+            assert!(result.is_err(), "accepted unsafe name {name:?}");
+        }
+        assert!(!inst.pip_dir().join("staging").exists());
     }
 
     #[test]
@@ -825,7 +1600,8 @@ pub(crate) mod tests {
             base.join("Base.esm").is_file() && base.join("Textures/a.dds").is_file() && base.join("Base.ini").is_file()
         );
         assert!(base.join("meta.ini").is_file());
-        assert!(inst.downloads_dir.join("base.zip.meta").is_file());
+        let base_lock = lock.mods.iter().find(|m| m.name == "Base Mod").unwrap();
+        assert!(cache_path(base_lock, &base_lock.files[0], &inst).unwrap().join("archive/base.zip.meta").is_file());
         assert_eq!(fs::read_to_string(inst.mods_dir.join("Fomod Mod/size.txt")).unwrap(), "big");
         let game = inst.game_path.clone().unwrap();
         assert!(game.join("nvse_loader.exe").is_file());
@@ -993,6 +1769,99 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn interrupted_swap_is_not_silently_accepted_on_retry() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("m.zip");
+        make_zip(&a, &[("file.txt", b"old")]);
+        let old = single_archive_lock(&a, "Managed", BTreeMap::new(), None).unwrap();
+        apply(&old, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        fs::copy(&a, t.path().join("old.zip")).unwrap();
+        make_zip(&a, &[("file.txt", b"new")]);
+        let new = single_archive_lock(&a, "Managed", BTreeMap::new(), None).unwrap();
+        FAIL_AT.with(|f| f.set("simulated-crash"));
+        assert!(apply(&new, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).is_err());
+        FAIL_AT.with(|f| f.set(""));
+        assert!(State::load(&inst).is_err(), "views must not trust state during interrupted swap");
+        fs::copy(t.path().join("old.zip"), &a).unwrap();
+        let err = apply(&old, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap_err();
+        assert!(format!("{err:#}").contains("interrupted"));
+    }
+
+    #[test]
+    fn failed_post_swap_restores_files_and_previous_state() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("m.zip");
+        make_zip(&a, &[("file.txt", b"old")]);
+        let old = single_archive_lock(&a, "Managed", BTreeMap::new(), None).unwrap();
+        apply(&old, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        let state_before = fs::read(State::path(&inst)).unwrap();
+        make_zip(&a, &[("file.txt", b"new")]);
+        let new = single_archive_lock(&a, "Managed", BTreeMap::new(), None).unwrap();
+        for point in ["after-swap", "before-save", "state-save"] {
+            FAIL_AT.with(|f| f.set(point));
+            let result = apply(&new, &inst, &FakeRemote::default(), &Options::default(), &|_| {});
+            FAIL_AT.with(|f| f.set(""));
+            assert!(result.is_err(), "{point}");
+            assert_eq!(fs::read(inst.mods_dir.join("Managed/file.txt")).unwrap(), b"old", "{point}");
+            assert_eq!(fs::read(State::path(&inst)).unwrap(), state_before, "{point}");
+        }
+    }
+
+    #[test]
+    fn failed_restore_keeps_original_backup_and_recovery_journal() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("m.zip");
+        make_zip(&a, &[("new.txt", b"new")]);
+        let lock = single_archive_lock(&a, "User Mod", BTreeMap::new(), None).unwrap();
+        let opts = Options { force: true, ..Default::default() };
+        FAIL_AT.with(|f| f.set("rename-and-rollback"));
+        let result = apply(&lock, &inst, &FakeRemote::default(), &opts, &|_| {});
+        FAIL_AT.with(|f| f.set(""));
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("old folder remains at"), "{err}");
+        assert!(inst.pip_dir().join("pending-mod-install.json").is_file());
+        let backup_root = inst.mods_dir.canonicalize().unwrap().parent().unwrap().join(".pip-mod-backups");
+        let saved = fs::read_dir(backup_root).unwrap().next().unwrap().unwrap().path();
+        assert!(saved.join("User.esp").is_file());
+        assert!(State::load(&inst).is_err());
+    }
+
+    #[test]
+    fn forced_foreign_mod_survives_final_rename_failure() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("m.zip");
+        make_zip(&a, &[("new.txt", b"new")]);
+        let lock = single_archive_lock(&a, "User Mod", BTreeMap::new(), None).unwrap();
+        let opts = Options { force: true, ..Default::default() };
+        FAIL_AT.with(|f| f.set("final-rename"));
+        let result = apply(&lock, &inst, &FakeRemote::default(), &opts, &|_| {});
+        FAIL_AT.with(|f| f.set(""));
+        assert!(result.is_err());
+        assert!(inst.mods_dir.join("User Mod/User.esp").is_file());
+        assert!(!inst.pip_dir().join("pending-mod-install.json").exists());
+    }
+
+    #[test]
+    fn forced_foreign_mod_survives_candidate_copy_failure() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("m.zip");
+        make_zip(&a, &[("new.txt", b"new")]);
+        let lock = single_archive_lock(&a, "User Mod", BTreeMap::new(), None).unwrap();
+        let opts = Options { force: true, ..Default::default() };
+        FAIL_AT.with(|f| f.set("candidate-copy"));
+        let result = apply(&lock, &inst, &FakeRemote::default(), &opts, &|_| {});
+        FAIL_AT.with(|f| f.set(""));
+        assert!(result.is_err());
+        assert!(inst.mods_dir.join("User Mod/User.esp").is_file());
+        assert!(!inst.mods_dir.join("User Mod/new.txt").exists());
+    }
+
+    #[test]
     fn refuses_foreign_mod_folder_without_force() {
         let t = tempfile::tempdir().unwrap();
         let inst = instance(t.path());
@@ -1007,6 +1876,37 @@ pub(crate) mod tests {
             apply(&lock, &inst, &r, &Options { partial: true, force: true, ..Default::default() }, &|_| {}).unwrap();
         assert!(rep.notes.iter().any(|n| n.contains("moved to")));
         assert!(inst.mods_dir.join("User Mod/x.esp").is_file());
+    }
+
+    #[test]
+    fn disabled_game_root_archive_changes_do_not_stale_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("disabled.zip");
+        fs::write(&a, b"first").unwrap();
+        let recipe = t.path().join("p.toml");
+        fs::write(
+            &recipe,
+            "[pack]\nname='P'\n[[mod]]\nname='Disabled'\narchive='disabled.zip'\ntarget='game-root'\nenabled=false\n",
+        )
+        .unwrap();
+        let (lock, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        fs::write(&a, b"other").unwrap();
+        assert!(!lock.is_stale(&recipe).unwrap());
+    }
+
+    #[test]
+    fn disabled_game_root_does_not_require_a_local_archive_or_game_path() {
+        let t = tempfile::tempdir().unwrap();
+        let mut inst = instance(t.path());
+        inst.game_path = None;
+        let a = t.path().join("nvse.zip");
+        make_zip(&a, &[("nvse_loader.exe", b"loader")]);
+        let mut lock = single_archive_lock(&a, "Disabled", BTreeMap::new(), None).unwrap();
+        lock.mods[0].target = Target::GameRoot;
+        lock.mods[0].enabled = false;
+        fs::remove_file(a).unwrap();
+        let report = apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        assert!(report.installed.is_empty());
     }
 
     #[test]
@@ -1044,5 +1944,70 @@ pub(crate) mod tests {
             assert!(err.contains("not New Vegas"), "{err}");
         }
         assert!(!inst.mods_dir.join("Some Mod").exists());
+    }
+
+    #[test]
+    fn fix_order_and_health_refuse_interrupted_swap_journal() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("m.zip");
+        make_zip(&a, &[("a.esp", &plugin_bytes(false, &["FalloutNV.esm"]))]);
+        let lock = single_archive_lock(&a, "Broken", BTreeMap::new(), None).unwrap();
+        FAIL_AT.with(|f| f.set("simulated-crash"));
+        assert!(apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).is_err());
+        FAIL_AT.with(|f| f.set(""));
+        assert!(inst.pip_dir().join("pending-mod-install.json").is_file());
+
+        let profile = inst.profile(None).unwrap();
+        let plugins_before = fs::read(profile.dir.join("plugins.txt")).unwrap();
+        let order_before = fs::read(profile.dir.join("loadorder.txt")).unwrap();
+
+        for opts in [Options::default(), Options { dry_run: true, ..Default::default() }] {
+            let err = format!("{:#}", fix_order(&inst, &opts).unwrap_err());
+            assert!(err.contains("interrupted mod installation"), "{err}");
+        }
+        let err = format!("{:#}", health(&inst, None).unwrap_err());
+        assert!(err.contains("interrupted mod installation"), "{err}");
+        assert_eq!(fs::read(profile.dir.join("plugins.txt")).unwrap(), plugins_before);
+        assert_eq!(fs::read(profile.dir.join("loadorder.txt")).unwrap(), order_before);
+    }
+
+    #[test]
+    fn new_mod_failure_before_swap_removes_recovery_journal() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("m.zip");
+        make_zip(&a, &[("file.txt", b"hello")]);
+        let lock = single_archive_lock(&a, "BrandNew", BTreeMap::new(), None).unwrap();
+
+        for point in ["candidate-copy", "final-rename"] {
+            FAIL_AT.with(|f| f.set(point));
+            let err = apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {});
+            FAIL_AT.with(|f| f.set(""));
+            assert!(err.is_err(), "{point}");
+            assert!(!inst.mods_dir.join("BrandNew").exists(), "{point}");
+            assert!(!inst.pip_dir().join("pending-mod-install.json").exists(), "{point}");
+            assert!(State::load(&inst).is_ok(), "{point}");
+        }
+        apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        assert!(inst.mods_dir.join("BrandNew/file.txt").is_file());
+    }
+
+    #[test]
+    fn apply_rejects_traversal_subdir_in_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a = t.path().join("nvse.zip");
+        make_zip(&a, &[("nvse_loader.exe", b"loader")]);
+        for target in [Target::GameRoot, Target::Data] {
+            let mut lock = single_archive_lock(&a, "EscapeMod", BTreeMap::new(), None).unwrap();
+            lock.mods[0].target = target;
+            lock.mods[0].subdir = Some("../outside".into());
+            let err =
+                format!("{:#}", apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap_err());
+            assert!(err.contains("unsafe path"), "{err}");
+        }
+        assert!(!inst.mods_dir.join("EscapeMod").exists());
+        assert!(!inst.game_path.unwrap().join("nvse_loader.exe").exists());
     }
 }

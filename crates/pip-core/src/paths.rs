@@ -23,6 +23,7 @@ pub fn check_relative(rel: &str) -> Result<()> {
 
 /// Find `rel` under `root`, ignoring case. Returns the real on-disk path.
 pub fn find_ci(root: &Path, rel: &str) -> Option<PathBuf> {
+    check_relative(rel).ok()?;
     let mut cur = root.to_path_buf();
     // Always scan rather than trusting `exists()`: on Windows that succeeds
     // for any casing, and callers want the name as it is on disk.
@@ -113,6 +114,14 @@ mod tests {
         assert!(check_relative("../evil.dll").is_err());
         assert!(check_relative("C:\\Windows\\x").is_err());
         assert!(check_relative("meshes/ok.nif").is_ok());
+
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("secret.txt");
+        fs::write(&outside, b"no").unwrap();
+        let sub = t.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        assert!(find_ci(&sub, "../secret.txt").is_none());
+        assert!(find_ci(&sub, &outside.to_string_lossy()).is_none());
     }
 
     #[test]

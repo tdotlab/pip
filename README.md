@@ -60,14 +60,28 @@ Vegas guide as a recipe, a starting point for real lists.
 
 ## What Pip changes
 
-Mods go into MO2's `mods/` folder with a `meta.ini`; archives stay in
-`downloads/` with `.meta` files, as if MO2 had downloaded them. Pip's mods sit in
-a block at the top of `modlist.txt`; mods you installed yourself are left alone.
+Mods go into MO2's `mods/` folder with a `meta.ini`. Remote archives are kept in
+Pip's source-keyed cache and copied to MO2's `downloads/` for visibility, with
+`.meta` files for Nexus downloads. An existing filename is never overwritten:
+Pip uses a different name for a collision. Existing downloads are reused only
+when a trusted lock supplies a matching SHA-256; otherwise Pip re-downloads.
+Pip's mods sit in a block at the top of `modlist.txt`; mods you installed
+yourself are left alone unless replacement is explicitly forced.
 The one exception: every plugin file in the load order, yours and the game's
 included, gets the modification date that matches its position, as MO2 does when
 it launches the game. The old dates are saved in the backup.
 Game-root files (xNVSE) are copied into the game folder and tracked. State,
-staging and backups live in `<instance>/pip/`.
+staging and profile backups live in `<instance>/pip/`. Replaced mod folders,
+including forced replacements, are kept in `.pip-mod-backups` beside the
+physical mods directory. If an interrupted swap leaves
+`pip/pending-mod-install.json`, inspect that file and the referenced folders,
+reconcile them with `pip/state.json`, and remove the journal only after recovery.
+Game-root file copies are not transactional.
+
+For local archives in data mods and enabled game-root mods, Pip checks the
+planned SHA-256 whenever the file is present. An unavailable archive can be
+omitted only for an unchanged installed mod (or a disabled game-root entry);
+an install or update still needs the archive.
 
 ## Desktop app (preview)
 

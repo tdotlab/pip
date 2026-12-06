@@ -102,6 +102,16 @@ The CLI was called `pipnv` during the live runs below.
 
 ## Known limits
 
+- Builder edits the recipe itself before approval. The desktop gate does not
+  prevent the CLI or another program from reading, installing from, or changing
+  the recipe while a turn or proposal is pending. A corrupted snapshot fails
+  closed and is set aside into `.corrupt.*` on discard so editing can resume.
+- Local archive digest checks and source-keyed caching are offline-tested only;
+  they do not provide atomic protection against another process changing files
+  during an install. Cache checks do not authenticate a server's first response.
+- Old managed mod folders accumulate in `.pip-mod-backups` next to the mods
+  directory. Rollback after a failed final rename has not been fault-injected;
+  the old folder is retained if automatic restore itself fails.
 - FOMOD version requirements (game, script extender, mod manager) are assumed
   met.
 - A FOMOD is evaluated when its mod is installed. If its fingerprint (files,
@@ -166,16 +176,36 @@ Verified for the new Builder, 2026-12-05:
 - Release build: starts signed out with no errors, `builder_models` refuses
   without a sign-in, `open_url` refuses a non-https address.
 
+Verified for Builder's approval boundary, 2026-12-06:
+
+- Desktop offline tests (`cargo test` in `app/src-tauri`, 39): revision-bound
+  proposal accept and discard (rejecting stale revisions after external edits),
+  discard after a missing recipe, corrupt-snapshot set-aside with revision
+  matching and file preservation, pack-level change summaries, `proposal_peek`
+  revision parity, and the Play gate excluding desktop install across instances.
+
 Also on the browser mock, 2026-12-05: the plugin problem count on the tab, Fix
 load order from the banner and the top bar, the sign-in waiting state with Copy
 the link, and the shortened email and folders in Setup.
 
 Not checked:
 
-- Play (MO2 `-i <instance> run`) from the app.
+- Play (MO2 `-i <instance> run`) from the app, and its exclusion with Install.
 - Accepting a proposal that adds or removes mods (only a changed `why` was
-  tried, with the old Builder), and a proposal left waiting when the app closes
-  (the snapshot is in memory, so the edit stays).
+  tried with the old Builder), or recovering a pending proposal, the standalone
+  recovery card, multi-window peek/refresh, or corrupt-snapshot set-aside in the
+  actual desktop UI (offline unit tests only).
+
+Known limits of the desktop approval boundary:
+
+- The boundary lock is cooperative across desktop instances: the CLI, external
+  editors, and an MO2 launched outside Pip do not take it.
+- The revision check catches recipe edits made between review and decision,
+  not edits made between Accept and a later Install.
+- File writes sync contents before rename, and Unix builds best-effort sync the
+  parent directory, while Windows directory entries are not explicitly flushed;
+  abrupt process exit is tested, not power loss.
+- A recipe whose pre-turn text did not parse can only be discarded.
 
 ### Builder, unverified against OpenAI
 

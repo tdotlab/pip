@@ -19,12 +19,12 @@ use crate::pack::{Settings, blocking, pack_view};
 use agent::{Thread, Threads};
 use anyhow::{Context, anyhow};
 use auth::{Endpoints, NotReady, Store};
-use pip_core::mo2;
 use pip_core::recipe::{self, Recipe};
 use pip_core::view::{ModView, PackView};
 use responses::{Ev, Failure, Features, Kind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -38,6 +38,7 @@ const EXAMPLE: &str = include_str!("../../../../recipes/examples/vnv-utilities.t
 /// The port the sign-in callback asks for first (any free port works).
 const LOGIN_PORT: u16 = 1460;
 
+#[derive(Clone)]
 pub struct Builder(Arc<Inner>);
 
 struct Inner {
@@ -50,6 +51,7 @@ struct Inner {
     login: Mutex<Option<Arc<AtomicBool>>>,
     turn: Mutex<Option<Running>>,
     snapshot: Mutex<Option<Snapshot>>,
+    snapshot_file: PathBuf,
     /// Request parts the route turned down, dropped for the rest of the run.
     features: Mutex<Features>,
 }
@@ -61,8 +63,10 @@ struct Running {
     cancel: Arc<AtomicBool>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
+    #[serde(default)]
+    id: String,
     path: PathBuf,
     text: String,
     /// The Builder conversation whose turn changed it.
@@ -81,13 +85,28 @@ impl Default for Builder {
             lock: Mutex::new(()),
             login: Mutex::new(None),
             turn: Mutex::new(None),
-            snapshot: Mutex::new(None),
+            snapshot: Mutex::new(read_snapshot(&dir.join("proposal.json")).ok().flatten()),
+            snapshot_file: dir.join("proposal.json"),
             features: Mutex::new(Features::default()),
         }))
     }
 }
 
 impl Builder {
+    /// Acquire the boundary lock without checking for a pending snapshot.
+    pub(crate) fn exclusive(&self) -> anyhow::Result<std::fs::File> {
+        lock_boundary(&self.0)
+    }
+
+    /// Serialize desktop mutations with Builder, including across processes.
+    pub(crate) fn idle(&self) -> anyhow::Result<std::fs::File> {
+        let gate = self.exclusive()?;
+        if read_snapshot(&self.0.snapshot_file)?.is_some() {
+            anyhow::bail!("Accept or discard Builder's changes first");
+        }
+        Ok(gate)
+    }
+
     /// Stop whatever is running (the app is closing).
     pub fn stop(&self) {
         if let Some(c) = self.0.login.lock().unwrap().take() {
@@ -311,7 +330,11 @@ pub async fn builder_send(
     }
     let prep = b.clone();
     let preview: String = text.trim().chars().take(80).collect();
-    let (mut thread, ws) = blocking(move || {
+    let (mut thread, ws, gate) = blocking(move || {
+        let gate = lock_boundary(&prep)?;
+        if read_snapshot(&prep.snapshot_file)?.is_some() {
+            anyhow::bail!("Accept or discard Builder's changes first");
+        }
         let s = Settings::load();
         let recipe = s.current.clone().ok_or_else(|| anyhow!("open a pack first"))?;
         let thread = match &thread_id {
@@ -325,10 +348,10 @@ pub async fn builder_send(
                 ..Default::default()
             },
         };
-        begin_proposal(&prep, &recipe, &thread.id)?;
         prep.threads.save(&thread)?;
+        begin_proposal(&prep, &recipe, &thread.id)?;
         let ws = tools::Workspace { recipe, instance: s.instance().ok(), profile: s.profile.clone() };
-        Ok((thread, ws))
+        Ok((thread, ws, gate))
     })
     .await?;
 
@@ -345,7 +368,14 @@ pub async fn builder_send(
     let user_text = text;
     std::thread::spawn(move || {
         let emit_app = app.clone();
-        let emit = move |method: &str, params: Value| notify(&emit_app, method, params);
+        let completed = Mutex::new(None);
+        let emit = |method: &str, params: Value| {
+            if method == "turn/completed" {
+                *completed.lock().unwrap() = Some(params);
+            } else {
+                notify(&emit_app, method, params);
+            }
+        };
         let mut model = Live {
             b: b.clone(),
             model,
@@ -367,6 +397,10 @@ pub async fn builder_send(
             eprintln!("saving the Builder conversation: {e:#}");
         }
         b.turn.lock().unwrap().take();
+        drop(gate);
+        if let Some(params) = completed.into_inner().unwrap() {
+            notify(&app, "turn/completed", params);
+        }
     });
     Ok(started)
 }
@@ -497,15 +531,119 @@ impl agent::Model for Live {
 
 // --- The proposal ----------------------------------------------------------------------
 
-/// Keep the recipe's text before Builder's turn. A proposal still waiting
-/// keeps its original text, so accepting or discarding covers every turn since.
-fn begin_proposal(b: &Inner, path: &Path, thread: &str) -> anyhow::Result<()> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut snap = b.snapshot.lock().unwrap();
-    match snap.as_mut() {
-        Some(old) if old.path == path => old.thread = thread.to_string(),
-        _ => *snap = Some(Snapshot { path: path.to_path_buf(), text, thread: thread.to_string() }),
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
     }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Write via a synced sibling temp file and rename over `path`.
+fn write_synced(path: &Path, text: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("pip-tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    file.write_all(text.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
+    file.sync_all().with_context(|| format!("syncing {}", tmp.display()))?;
+    drop(file);
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    sync_parent_dir(path);
+    Ok(())
+}
+
+enum SnapshotState {
+    None,
+    Valid(Snapshot),
+    Corrupt { revision: String, error: String },
+}
+
+fn read_snapshot(path: &Path) -> anyhow::Result<Option<Snapshot>> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(Some(serde_json::from_slice(&data).context("reading Builder's saved proposal")?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn inspect_snapshot(path: &Path) -> anyhow::Result<SnapshotState> {
+    match std::fs::read(path) {
+        Ok(data) => match serde_json::from_slice::<Snapshot>(&data) {
+            Ok(snap) => Ok(SnapshotState::Valid(snap)),
+            Err(e) => {
+                Ok(SnapshotState::Corrupt { revision: format!("corrupt:{}", sha256_hex(&data)), error: e.to_string() })
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SnapshotState::None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn revision_of(snap: &Snapshot) -> String {
+    let content_part = match std::fs::read(&snap.path) {
+        Ok(bytes) => sha256_hex(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing".to_string(),
+        Err(e) => format!("unreadable-{:?}", e.kind()),
+    };
+    format!("{}:{}", snap.id, content_part)
+}
+
+#[cfg(test)]
+fn proposal_revision(b: &Inner) -> anyhow::Result<String> {
+    let _gate = lock_boundary(b)?;
+    match inspect_snapshot(&b.snapshot_file)? {
+        SnapshotState::None => anyhow::bail!("no Builder proposal is pending"),
+        SnapshotState::Valid(snap) => Ok(revision_of(&snap)),
+        SnapshotState::Corrupt { revision, .. } => Ok(revision),
+    }
+}
+
+fn peek_revision(b: &Inner) -> anyhow::Result<Option<String>> {
+    match inspect_snapshot(&b.snapshot_file)? {
+        SnapshotState::None => Ok(None),
+        SnapshotState::Valid(snap) => Ok(Some(revision_of(&snap))),
+        SnapshotState::Corrupt { revision, .. } => Ok(Some(revision)),
+    }
+}
+
+fn lock_boundary(b: &Inner) -> anyhow::Result<std::fs::File> {
+    let path = b.snapshot_file.with_extension("lock");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    file.try_lock().map_err(|e| anyhow!("Builder or another pack operation is in progress: {e}"))?;
+    Ok(file)
+}
+
+/// Keep the recipe's text before Builder's turn until it is resolved.
+fn begin_proposal(b: &Inner, path: &Path, thread: &str) -> anyhow::Result<()> {
+    let mut snap = b.snapshot.lock().unwrap();
+    if read_snapshot(&b.snapshot_file)?.is_some() {
+        anyhow::bail!("Accept or discard Builder's changes before starting another turn");
+    }
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let snapshot = Snapshot { id: auth::random_id("prop"), path: path.to_path_buf(), text, thread: thread.to_string() };
+    std::fs::create_dir_all(b.snapshot_file.parent().unwrap())?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&b.snapshot_file)
+        .context("creating Builder's proposal snapshot")?;
+    use std::io::Write;
+    file.write_all(&serde_json::to_vec(&snapshot)?)?;
+    file.sync_all()?;
+    drop(file);
+    sync_parent_dir(&b.snapshot_file);
+    *snap = Some(snapshot);
     Ok(())
 }
 
@@ -525,87 +663,233 @@ pub struct Changed {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Proposal {
+    id: String,
+    revision: String,
     /// The Builder conversation it came from.
     thread_id: String,
+    pack_changes: Vec<String>,
     adds: Vec<Added>,
     removes: Vec<String>,
     changes: Vec<Changed>,
+    can_accept: bool,
+    corrupt: bool,
     /// The recipe does not read; only Discard makes sense. (Builder's own
     /// edits are checked, so this means the file changed some other way.)
     error: Option<String>,
 }
 
+fn error_proposal(id: String, revision: String, thread_id: String, corrupt: bool, message: String) -> Proposal {
+    Proposal {
+        id,
+        revision,
+        thread_id,
+        pack_changes: vec![],
+        adds: vec![],
+        removes: vec![],
+        changes: vec![],
+        can_accept: false,
+        corrupt,
+        error: Some(message),
+    }
+}
+
+fn diff_pack(old: &Recipe, new: &Recipe) -> Vec<String> {
+    let mut out = Vec::new();
+    if old.pack.name != new.pack.name {
+        out.push(format!("pack name: \"{}\" -> \"{}\"", old.pack.name, new.pack.name));
+    }
+    if old.pack.game != new.pack.game {
+        out.push(format!("pack game: \"{}\" -> \"{}\"", old.pack.game, new.pack.game));
+    }
+    if old.pack.description != new.pack.description {
+        out.push("description changed".into());
+    }
+    if old.pack.author != new.pack.author {
+        out.push("author changed".into());
+    }
+    out
+}
+
+fn check_proposal(b: &Inner, view: impl FnOnce(&Path) -> anyhow::Result<PackView>) -> anyhow::Result<Option<Proposal>> {
+    let _gate = lock_boundary(b)?;
+    let snap = match inspect_snapshot(&b.snapshot_file)? {
+        SnapshotState::None => return Ok(None),
+        SnapshotState::Corrupt { revision, error } => {
+            return Ok(Some(error_proposal(
+                String::new(),
+                revision,
+                String::new(),
+                true,
+                format!(
+                    "Builder's saved proposal ({}) can't be read: {error}. Pip won't change the pack until it is dealt with. Check the recipe by hand, then set the saved proposal aside (it is moved, not deleted).",
+                    b.snapshot_file.display()
+                ),
+            )));
+        }
+        SnapshotState::Valid(s) => s,
+    };
+    let revision = revision_of(&snap);
+    let after = match std::fs::read_to_string(&snap.path) {
+        Ok(s) => s,
+        Err(e) => {
+            return Ok(Some(error_proposal(
+                snap.id,
+                revision,
+                snap.thread,
+                false,
+                format!(
+                    "Couldn't read {} ({e}). Discard puts back the version from before Builder's turn.",
+                    snap.path.display()
+                ),
+            )));
+        }
+    };
+    if after == snap.text {
+        std::fs::remove_file(&b.snapshot_file)?;
+        b.snapshot.lock().unwrap().take();
+        return Ok(None);
+    }
+    let old = match Recipe::parse(&snap.text) {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(Some(error_proposal(
+                snap.id,
+                revision,
+                snap.thread,
+                false,
+                format!("The recipe before Builder's turn couldn't be parsed ({e:#}). Discard puts that file back."),
+            )));
+        }
+    };
+    let new = match Recipe::parse(&after).and_then(|r| r.validate().map(|_| r)) {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(Some(error_proposal(
+                snap.id,
+                revision,
+                snap.thread,
+                false,
+                format!("The recipe has a problem: {e:#}"),
+            )));
+        }
+    };
+    let pack_changes = diff_pack(&old, &new);
+    let d = recipe::diff(&old, &new);
+    let adds = if d.adds.is_empty() {
+        vec![]
+    } else {
+        let mut v = match view(&snap.path) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(Some(error_proposal(
+                    snap.id,
+                    revision,
+                    snap.thread,
+                    false,
+                    format!("Couldn't read the pack to list the changes: {e:#}"),
+                )));
+            }
+        };
+        d.adds
+            .into_iter()
+            .filter_map(|(after, name)| {
+                let i = v.mods.iter().position(|m| m.name == name)?;
+                Some(Added { after, mod_: v.mods.remove(i) })
+            })
+            .collect()
+    };
+    Ok(Some(Proposal {
+        id: snap.id,
+        revision,
+        thread_id: snap.thread,
+        pack_changes,
+        adds,
+        removes: d.removes,
+        changes: d.changes.into_iter().map(|(name, what)| Changed { name, what }).collect(),
+        can_accept: true,
+        corrupt: false,
+        error: None,
+    }))
+}
+
 /// After a turn: what Builder changed in the recipe, or None.
 #[tauri::command]
 pub async fn proposal_check(state: State<'_, Builder>) -> Result<Option<Proposal>, String> {
-    let Some(Snapshot { path, text: before, thread: thread_id }) = state.0.snapshot.lock().unwrap().clone() else {
-        return Ok(None);
-    };
-    let after = std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    if after == before {
-        state.0.snapshot.lock().unwrap().take();
-        return Ok(None);
+    let b = state.0.clone();
+    blocking(move || check_proposal(&b, |path| pack_view(&Settings::load(), path))).await
+}
+
+/// Lightweight check for whether a proposal snapshot exists and its current revision.
+#[tauri::command]
+pub async fn proposal_peek(state: State<'_, Builder>) -> Result<Option<String>, String> {
+    let b = state.0.clone();
+    blocking(move || peek_revision(&b)).await
+}
+
+fn resolve_proposal<T>(
+    b: &Inner,
+    accept: bool,
+    revision: &str,
+    view: impl FnOnce(&Path) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _gate = lock_boundary(b)?;
+    let snap = read_snapshot(&b.snapshot_file)?.ok_or_else(|| anyhow!("no Builder proposal is pending"))?;
+    if revision_of(&snap) != revision {
+        anyhow::bail!(
+            "The recipe or Builder's proposal changed since you reviewed it. Look at it again before deciding."
+        );
     }
-    let result = blocking(move || {
-        let old = Recipe::parse(&before).context("the recipe before Builder's turn")?;
-        let new = match Recipe::parse(&after).and_then(|r| r.validate().map(|_| r)) {
-            Ok(r) => r,
-            Err(e) => {
-                return Ok(Proposal {
-                    thread_id,
-                    adds: vec![],
-                    removes: vec![],
-                    changes: vec![],
-                    error: Some(format!("The recipe has a problem: {e:#}")),
-                });
+    if accept {
+        Recipe::load(&snap.path)?.validate()?;
+    } else {
+        write_synced(&snap.path, &snap.text)?;
+    }
+    let result = view(&snap.path)?;
+    std::fs::remove_file(&b.snapshot_file)?;
+    b.snapshot.lock().unwrap().take();
+    Ok(result)
+}
+
+fn set_aside(b: &Inner, revision: &str) -> anyhow::Result<()> {
+    let _gate = lock_boundary(b)?;
+    match inspect_snapshot(&b.snapshot_file)? {
+        SnapshotState::None => anyhow::bail!("no Builder proposal is pending"),
+        SnapshotState::Valid(_) => anyhow::bail!("The saved proposal is readable; accept or discard it instead."),
+        SnapshotState::Corrupt { revision: current, .. } => {
+            if current != revision {
+                anyhow::bail!(
+                    "The saved proposal changed since you checked it. Look at it again before setting it aside."
+                );
             }
-        };
-        let d = recipe::diff(&old, &new);
-        let s = Settings::load();
-        let mut view = pack_view(&s, &path)?;
-        let adds = d
-            .adds
-            .into_iter()
-            .filter_map(|(after, name)| {
-                let i = view.mods.iter().position(|m| m.name == name)?;
-                Some(Added { after, mod_: view.mods.remove(i) })
-            })
-            .collect();
-        Ok(Proposal {
-            thread_id,
-            adds,
-            removes: d.removes,
-            changes: d.changes.into_iter().map(|(name, what)| Changed { name, what }).collect(),
-            error: None,
-        })
-    })
-    .await?;
-    Ok(Some(result))
+            let backup = b.snapshot_file.with_file_name(format!("proposal.corrupt-{}.json", auth::now()));
+            std::fs::rename(&b.snapshot_file, &backup)
+                .with_context(|| format!("moving {} to {}", b.snapshot_file.display(), backup.display()))?;
+            sync_parent_dir(&backup);
+            b.snapshot.lock().unwrap().take();
+            Ok(())
+        }
+    }
 }
 
 /// Keep Builder's edit. Returns the pack as it now is.
 #[tauri::command]
-pub async fn proposal_accept(state: State<'_, Builder>) -> Result<PackView, String> {
-    state.0.snapshot.lock().unwrap().take();
-    blocking(|| {
-        let s = Settings::load();
-        pack_view(&s, &s.current.clone().ok_or_else(|| anyhow!("no pack is open"))?)
-    })
-    .await
+pub async fn proposal_accept(state: State<'_, Builder>, revision: String) -> Result<PackView, String> {
+    let b = state.0.clone();
+    blocking(move || resolve_proposal(&b, true, &revision, |path| pack_view(&Settings::load(), path))).await
 }
 
 /// Put the recipe back as it was before Builder's turn.
 #[tauri::command]
-pub async fn proposal_discard(state: State<'_, Builder>) -> Result<PackView, String> {
-    let snap = state.0.snapshot.lock().unwrap().take();
-    blocking(move || {
-        let s = Settings::load();
-        if let Some(Snapshot { path, text, .. }) = snap {
-            mo2::write_atomic(&path, &text)?;
-        }
-        pack_view(&s, &s.current.clone().ok_or_else(|| anyhow!("no pack is open"))?)
-    })
-    .await
+pub async fn proposal_discard(state: State<'_, Builder>, revision: String) -> Result<PackView, String> {
+    let b = state.0.clone();
+    blocking(move || resolve_proposal(&b, false, &revision, |path| pack_view(&Settings::load(), path))).await
+}
+
+/// Move a corrupt saved proposal aside so the pack can be used again.
+#[tauri::command]
+pub async fn proposal_set_aside(state: State<'_, Builder>, revision: String) -> Result<(), String> {
+    let b = state.0.clone();
+    blocking(move || set_aside(&b, &revision)).await
 }
 
 /// Open a web page (ChatGPT's usage settings, a mod page) in the default browser.
@@ -621,6 +905,294 @@ pub fn open_url(app: AppHandle, url: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_decision_cannot_discard_a_new_revision_or_proposal() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(&path, "original").unwrap();
+        let b = test_builder(t.path());
+        begin_proposal(&b, &path, "thread").unwrap();
+        std::fs::write(&path, "first edit").unwrap();
+        let first = proposal_revision(&b).unwrap();
+        std::fs::write(&path, "external edit").unwrap();
+        assert!(resolve_proposal(&b, false, &first, |_| Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external edit");
+        let second = proposal_revision(&b).unwrap();
+        resolve_proposal(&b, false, &second, |_| Ok(())).unwrap();
+        begin_proposal(&b, &path, "thread").unwrap();
+        std::fs::write(&path, "first edit").unwrap();
+        assert!(resolve_proposal(&b, false, &first, |_| Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first edit");
+    }
+
+    #[test]
+    fn a_pending_proposal_cannot_be_overwritten_by_another_pack() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a.toml");
+        let b = t.path().join("b.toml");
+        std::fs::write(&a, "original a").unwrap();
+        std::fs::write(&b, "original b").unwrap();
+        let builder = test_builder(t.path());
+        begin_proposal(&builder, &a, "one").unwrap();
+        std::fs::write(&a, "edited a").unwrap();
+        assert!(begin_proposal(&builder, &b, "two").is_err());
+        let snapshot = builder.snapshot.lock().unwrap().clone().unwrap();
+        assert_eq!(snapshot.path, a);
+        assert_eq!(snapshot.text, "original a");
+    }
+
+    fn test_builder(dir: &Path) -> Inner {
+        Inner {
+            ep: Endpoints::openai(),
+            store: Store::new(dir),
+            threads: Threads::new(&dir.join("threads")),
+            lock: Mutex::new(()),
+            login: Mutex::new(None),
+            turn: Mutex::new(None),
+            snapshot: Mutex::new(read_snapshot(&dir.join("proposal.json")).unwrap()),
+            snapshot_file: dir.join("proposal.json"),
+            features: Mutex::new(Features::default()),
+        }
+    }
+
+    #[test]
+    fn a_turn_snapshots_the_original_on_disk_before_edits() {
+        let t = tempfile::tempdir().unwrap();
+        let recipe = t.path().join("recipe.toml");
+        std::fs::write(&recipe, "original").unwrap();
+        let b = test_builder(t.path());
+        begin_proposal(&b, &recipe, "thread").unwrap();
+        assert!(t.path().join("proposal.json").is_file(), "the original must survive a crash before Builder edits");
+    }
+
+    #[test]
+    fn restarting_recovers_the_pending_snapshot() {
+        let t = tempfile::tempdir().unwrap();
+        let recipe = t.path().join("recipe.toml");
+        std::fs::write(&recipe, "original").unwrap();
+        begin_proposal(&test_builder(t.path()), &recipe, "thread").unwrap();
+        std::fs::write(&recipe, "unaccepted").unwrap();
+        let restarted = test_builder(t.path());
+        let recovered = restarted.snapshot.lock().unwrap().clone().expect("pending proposal must survive restart");
+        assert_eq!(recovered.text, "original");
+        assert_eq!(recovered.path, recipe);
+    }
+
+    #[test]
+    fn pending_proposal_blocks_pack_mutations_even_after_restart() {
+        let t = tempfile::tempdir().unwrap();
+        let recipe = t.path().join("recipe.toml");
+        std::fs::write(&recipe, "original").unwrap();
+        let builder = Builder(Arc::new(test_builder(t.path())));
+        begin_proposal(&builder.0, &recipe, "thread").unwrap();
+        assert!(builder.idle().is_err());
+        let restarted = Builder(Arc::new(test_builder(t.path())));
+        assert!(restarted.idle().is_err());
+        std::fs::write(&builder.0.snapshot_file, "corrupt").unwrap();
+        assert!(restarted.idle().is_err(), "unreadable snapshots must fail closed");
+    }
+
+    #[test]
+    fn pack_operations_and_turns_exclude_each_other_across_instances() {
+        let t = tempfile::tempdir().unwrap();
+        let a = Builder(Arc::new(test_builder(t.path())));
+        let b = Builder(Arc::new(test_builder(t.path())));
+        let install = a.idle().unwrap();
+        assert!(lock_boundary(&b.0).is_err(), "turn must not start during install");
+        drop(install);
+        let turn = lock_boundary(&a.0).unwrap();
+        assert!(b.idle().is_err(), "install or pack switch must not start during turn");
+        drop(turn);
+        assert!(b.idle().is_ok());
+    }
+
+    #[test]
+    fn recovered_proposal_can_be_discarded_and_releases_the_gate() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(&path, "[pack]\nname = 'Before'\n").unwrap();
+        let before = test_builder(t.path());
+        begin_proposal(&before, &path, "thread").unwrap();
+        std::fs::write(&path, "[pack]\nname = 'After'\n").unwrap();
+        drop(before);
+        let after = Builder(Arc::new(test_builder(t.path())));
+        let rev = proposal_revision(&after.0).unwrap();
+        resolve_proposal(&after.0, false, &rev, |p| Ok(std::fs::read_to_string(p)?)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[pack]\nname = 'Before'\n");
+        assert!(!after.0.snapshot_file.exists());
+        assert!(after.idle().is_ok());
+    }
+
+    #[test]
+    fn failed_resolution_retains_snapshot_and_blocks_pack_operations() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(&path, "[pack]\nname = 'Before'\n").unwrap();
+        let builder = Builder(Arc::new(test_builder(t.path())));
+        begin_proposal(&builder.0, &path, "thread").unwrap();
+        std::fs::write(&path, "[pack]\nname = 'After'\n").unwrap();
+        let rev = proposal_revision(&builder.0).unwrap();
+        assert!(
+            resolve_proposal(&builder.0, true, &rev, |_| -> anyhow::Result<()> { anyhow::bail!("view failed") })
+                .is_err()
+        );
+        assert!(builder.0.snapshot_file.exists());
+        assert!(builder.idle().is_err());
+        resolve_proposal(&builder.0, true, &rev, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "[pack]\nname = 'After'\n");
+        assert!(builder.idle().is_ok());
+    }
+
+    #[test]
+    fn boundary_lock_child() {
+        let Some(dir) = std::env::var_os("PIP_TEST_LOCK_CHILD") else { return };
+        let builder = Builder(Arc::new(test_builder(Path::new(&dir))));
+        assert!(builder.idle().is_err(), "another process holds the turn gate");
+    }
+
+    #[test]
+    fn turn_gate_blocks_a_separate_process() {
+        let t = tempfile::tempdir().unwrap();
+        let builder = test_builder(t.path());
+        let _turn = lock_boundary(&builder).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "builder::tests::boundary_lock_child", "--nocapture"])
+            .env("PIP_TEST_LOCK_CHILD", t.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn crash_recovery_child() {
+        let Some(dir) = std::env::var_os("PIP_TEST_CRASH_CHILD") else { return };
+        let dir = Path::new(&dir);
+        let b = test_builder(dir);
+        let _gate = lock_boundary(&b).unwrap();
+        begin_proposal(&b, &dir.join("recipe.toml"), "thread").unwrap();
+        std::fs::write(dir.join("recipe.toml"), "[pack]\nname = 'Unaccepted'\n").unwrap();
+        // Exit without dropping the gate or returning through the test harness.
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn abrupt_process_exit_preserves_a_discardable_proposal() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(&path, "[pack]\nname = 'Original'\n").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "builder::tests::crash_recovery_child", "--nocapture"])
+            .env("PIP_TEST_CRASH_CHILD", t.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let restarted = Builder(Arc::new(test_builder(t.path())));
+        assert!(restarted.idle().is_err());
+        let rev = proposal_revision(&restarted.0).unwrap();
+        resolve_proposal(&restarted.0, false, &rev, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[pack]\nname = 'Original'\n");
+        assert!(restarted.idle().is_ok());
+    }
+
+    #[test]
+    fn accept_rejects_a_revision_from_before_an_external_edit() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(&path, "[pack]\nname = 'Before'\n").unwrap();
+        let b = test_builder(t.path());
+        begin_proposal(&b, &path, "thread").unwrap();
+        std::fs::write(&path, "[pack]\nname = 'Reviewed'\n").unwrap();
+        let reviewed = proposal_revision(&b).unwrap();
+        std::fs::write(&path, "[pack]\nname = 'External'\n").unwrap();
+        assert!(resolve_proposal(&b, true, &reviewed, |_| Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[pack]\nname = 'External'\n");
+    }
+
+    #[test]
+    fn missing_recipe_yields_a_discardable_error_proposal() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(&path, "[pack]\nname = 'Before'\n").unwrap();
+        let b = Builder(Arc::new(test_builder(t.path())));
+        begin_proposal(&b.0, &path, "thread").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let p = check_proposal(&b.0, |_| anyhow::bail!("should not read view")).unwrap().unwrap();
+        assert!(!p.can_accept);
+        assert!(!p.corrupt);
+        assert!(p.error.as_deref().unwrap_or("").contains("Discard"));
+        resolve_proposal(&b.0, false, &p.revision, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[pack]\nname = 'Before'\n");
+        assert!(b.idle().is_ok());
+    }
+
+    #[test]
+    fn corrupt_snapshot_can_only_be_set_aside_with_its_revision() {
+        let t = tempfile::tempdir().unwrap();
+        let b = Builder(Arc::new(test_builder(t.path())));
+        std::fs::write(&b.0.snapshot_file, "{not valid json").unwrap();
+        let p = check_proposal(&b.0, |_| anyhow::bail!("should not read view")).unwrap().unwrap();
+        assert!(p.corrupt);
+        assert!(!p.can_accept);
+        assert!(p.revision.starts_with("corrupt:"));
+        assert!(set_aside(&b.0, "corrupt:wrong").is_err());
+        assert!(b.0.snapshot_file.exists());
+        set_aside(&b.0, &p.revision).unwrap();
+        assert!(!b.0.snapshot_file.exists());
+        assert!(b.idle().is_ok());
+        let moved: Vec<_> = std::fs::read_dir(t.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("proposal.corrupt-"))
+            .collect();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(std::fs::read_to_string(moved[0].path()).unwrap(), "{not valid json");
+    }
+
+    #[test]
+    fn pack_level_changes_are_listed() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(&path, "[pack]\nname = 'Before'\n").unwrap();
+        let b = test_builder(t.path());
+        begin_proposal(&b, &path, "thread").unwrap();
+        std::fs::write(&path, "[pack]\nname = 'After'\ndescription = 'Updated'\n").unwrap();
+        let p = check_proposal(&b, |_| anyhow::bail!("no adds, view should not be called")).unwrap().unwrap();
+        assert!(p.can_accept);
+        assert!(p.pack_changes.iter().any(|c| c.contains("Before") && c.contains("After")));
+        assert!(p.pack_changes.iter().any(|c| c.contains("description")));
+    }
+
+    #[test]
+    fn peek_matches_check() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(&path, "[pack]\nname = 'Before'\n").unwrap();
+        let b = test_builder(t.path());
+        assert_eq!(peek_revision(&b).unwrap(), None);
+        begin_proposal(&b, &path, "thread").unwrap();
+        std::fs::write(&path, "[pack]\nname = 'After'\n").unwrap();
+        let checked = check_proposal(&b, |_| anyhow::bail!("no adds")).unwrap().unwrap();
+        assert_eq!(peek_revision(&b).unwrap().as_deref(), Some(checked.revision.as_str()));
+
+        std::fs::write(&b.snapshot_file, "corrupt!").unwrap();
+        let corrupt = check_proposal(&b, |_| anyhow::bail!("corrupt")).unwrap().unwrap();
+        assert_eq!(peek_revision(&b).unwrap().as_deref(), Some(corrupt.revision.as_str()));
+    }
+
+    #[test]
+    fn play_gate_excludes_install_across_instances() {
+        let t = tempfile::tempdir().unwrap();
+        let a = Builder(Arc::new(test_builder(t.path())));
+        let b = Builder(Arc::new(test_builder(t.path())));
+        let install = a.idle().unwrap();
+        assert!(b.exclusive().is_err(), "Play must not start during install");
+        drop(install);
+        let play = b.exclusive().unwrap();
+        assert!(a.idle().is_err(), "install must not start while Play holds the gate");
+        drop(play);
+        assert!(a.idle().is_ok());
+    }
 
     #[test]
     fn the_instructions_carry_the_example_and_the_session() {

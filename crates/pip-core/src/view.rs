@@ -35,7 +35,7 @@ pub struct FileView {
     pub file_name: Option<String>,
     pub version: Option<String>,
     pub size: Option<u64>,
-    /// The archive is in MO2's downloads folder at the expected size.
+    /// The local archive exists or the exact source has an intact cache entry.
     pub downloaded: bool,
 }
 
@@ -174,18 +174,26 @@ fn status(m: &ModEntry, locked: Option<&LockedMod>, state: &State, mod_dir: Opti
     }
     match locked {
         Some(l) if l.fingerprint() != rec.fingerprint || l.target != rec.target => Status::Update,
+        Some(l)
+            if l.files.iter().any(|f| {
+                let Some(path) = &f.local else { return false };
+                if f.sha256.is_none() {
+                    return true;
+                }
+                match fs::metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                    Ok(_) => crate::lock::archive_sha256(path).ok().as_ref() != f.sha256.as_ref(),
+                }
+            }) =>
+        {
+            Status::Update
+        }
         _ => Status::Installed,
     }
 }
 
 fn files(m: &ModEntry, locked: Option<&LockedMod>, inst: Option<&Instance>) -> Vec<FileView> {
-    let have = |file_name: &str, size: Option<u64>| -> bool {
-        let Some(i) = inst else { return false };
-        match fs::metadata(i.downloads_dir.join(file_name)) {
-            Ok(meta) => size.is_none_or(|s| s == meta.len()),
-            Err(_) => false,
-        }
-    };
     if let Some(l) = locked {
         return l
             .files
@@ -195,7 +203,11 @@ fn files(m: &ModEntry, locked: Option<&LockedMod>, inst: Option<&Instance>) -> V
                 file_name: Some(f.file_name.clone()),
                 version: f.version.clone(),
                 size: f.size,
-                downloaded: f.local.as_ref().map(|p| p.is_file()).unwrap_or_else(|| have(&f.file_name, f.size)),
+                downloaded: f
+                    .local
+                    .as_ref()
+                    .map(|p| p.is_file())
+                    .unwrap_or_else(|| inst.is_some_and(|i| crate::apply::archive_cached(l, f, i))),
             })
             .collect();
     }
@@ -457,6 +469,26 @@ mod tests {
     use crate::apply::{Options, apply, mark_step, tests::instance};
     use crate::archive::tests::make_zip;
     use crate::lock::{plan, tests::FakeRemote};
+
+    #[test]
+    fn changed_local_archive_is_not_shown_as_current() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let archive = t.path().join("local.zip");
+        make_zip(&archive, &[("file.txt", b"first")]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\narchive='local.zip'\n").unwrap();
+        let (lock, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        lock.save(&lock::lock_path(&recipe)).unwrap();
+        apply(&lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        let bytes = fs::read(&archive).unwrap();
+        let mut changed = bytes.clone();
+        changed[0] ^= 1;
+        fs::write(&archive, changed).unwrap();
+        let v = pack(&recipe, Some(&inst), None).unwrap();
+        assert!(!v.planned);
+        assert_eq!(v.mods[0].status, Status::Update);
+    }
 
     #[test]
     fn statuses_follow_the_instance() {

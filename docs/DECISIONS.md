@@ -125,10 +125,32 @@ given it the whole disk. Typed Rust tools over `pip-core` run as the user but do
 only what they implement: write the open recipe, read MO2 and its downloads,
 query Nexus, read a few sites. There is no shell tool.
 
-**Builder changes a pack only through a proposal.** Builder edits the recipe
-file itself. Pip snapshots the recipe before each turn and shows the difference
-afterwards as a modlist diff plus marked rows; Discard writes the snapshot back.
-Approving each tool call would ask about single edits, not about the change to
-the pack; a snapshot makes it one decision. Installing stays a separate,
-explicit step that Builder has no tool for. The snapshot is held in memory only:
-if Pip closes while a proposal waits, the edit stays as if accepted.
+**Builder proposals are durable desktop decisions.** Builder edits the recipe
+file itself. Pip saves the original before each turn, shows the difference as a
+single decision, and restores it on Discard. A shared OS lock serializes turns
+with desktop install and pack operations, and the saved snapshot gates those
+operations until resolved, including after an application restart. This is not
+isolation from the CLI or other programs reading or writing the recipe.
+
+- *Revision tokens:* `proposal_accept` and `proposal_discard` require a
+  `<proposal-id>:<recipe-sha256>` revision token (or `corrupt:<snapshot-sha256>`
+  for set-aside) checked under the boundary lock so a stale window cannot
+  resolve a newer proposal or clobber an external recipe edit.
+- *Multi-window sync via peek polling:* Windows poll `proposal_peek` (lock-free
+  revision check) every 4 s and on focus and re-run `proposal_check` when the
+  revision changes, avoiding a cross-process IPC bus while keeping `idle` busy
+  retries bounded.
+- *Play gate:* `play` takes the boundary lock (`exclusive`) without requiring
+  snapshot resolution (playing with unaccepted recipe edits is harmless since
+  only Install applies the recipe), excluding concurrent desktop `install`.
+- *Corrupt snapshots:* unreadable `proposal.json` files are moved aside to
+  `proposal.corrupt-<unix>.json` rather than deleted, keeping recovery data
+  available for manual inspection.
+
+**Downloads use source-specific private cache entries.** A matching filename
+and size in MO2's downloads directory is not evidence of origin; Pip now caches
+by source identity and verifies a locally saved content digest. This detects
+subsequent corruption, not an initially malicious or changed remote response.
+Local archives instead record a SHA-256 in their lock; changing one requires a
+new plan. Replaced managed folders are retained outside MO2's mod list so a
+failed swap or later discovery of user-added files remains recoverable.

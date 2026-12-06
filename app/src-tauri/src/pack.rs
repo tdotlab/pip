@@ -2,6 +2,7 @@
 //! pip-core. Every disk change still goes through `pip_core::apply`, the
 //! recipe edit in `pip_core::recipe`, or Pip's own settings file.
 
+use crate::builder::Builder;
 use anyhow::{Context, Result, anyhow, bail};
 use pip_core::apply::{self, Options, Report};
 use pip_core::config;
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, State};
 
 /// The app's own settings: which recipes it knows, which one is open, and
 /// which MO2 instance and profile to use (None: the only New Vegas instance,
@@ -69,7 +70,7 @@ pub(crate) fn pack_view(s: &Settings, path: &Path) -> Result<PackView> {
     view::pack(path, inst.as_ref(), s.profile.as_deref())
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackEntry {
     path: PathBuf,
@@ -80,37 +81,40 @@ pub struct PackEntry {
     error: Option<String>,
 }
 
+fn packs_from(s: &Settings) -> Result<Vec<PackEntry>> {
+    let installed = match s.instance() {
+        Ok(i) => apply::State::load(&i)?.pack,
+        Err(_) => None,
+    };
+    Ok(s.packs
+        .iter()
+        .map(|p| {
+            let current = s.current.as_ref() == Some(p);
+            match Recipe::load(p) {
+                Ok(r) => PackEntry {
+                    path: p.clone(),
+                    installed: installed.as_deref() == Some(r.pack.name.as_str()),
+                    name: r.pack.name,
+                    mods: r.mods.len(),
+                    current,
+                    error: None,
+                },
+                Err(e) => PackEntry {
+                    path: p.clone(),
+                    name: p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    mods: 0,
+                    current,
+                    installed: false,
+                    error: Some(format!("{e:#}")),
+                },
+            }
+        })
+        .collect())
+}
+
 #[tauri::command]
 pub async fn packs() -> Result<Vec<PackEntry>, String> {
-    blocking(|| {
-        let s = Settings::load();
-        let installed = s.instance().ok().and_then(|i| apply::State::load(&i).ok()).and_then(|st| st.pack);
-        Ok(s.packs
-            .iter()
-            .map(|p| {
-                let current = s.current.as_ref() == Some(p);
-                match Recipe::load(p) {
-                    Ok(r) => PackEntry {
-                        path: p.clone(),
-                        installed: installed.as_deref() == Some(r.pack.name.as_str()),
-                        name: r.pack.name,
-                        mods: r.mods.len(),
-                        current,
-                        error: None,
-                    },
-                    Err(e) => PackEntry {
-                        path: p.clone(),
-                        name: p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                        mods: 0,
-                        current,
-                        installed: false,
-                        error: Some(format!("{e:#}")),
-                    },
-                }
-            })
-            .collect())
-    })
-    .await
+    blocking(|| packs_from(&Settings::load())).await
 }
 
 #[tauri::command]
@@ -126,8 +130,10 @@ pub async fn load_pack() -> Result<Option<PackView>, String> {
 }
 
 #[tauri::command]
-pub async fn select_pack(path: PathBuf) -> Result<PackView, String> {
+pub async fn select_pack(state: State<'_, Builder>, path: PathBuf) -> Result<PackView, String> {
+    let builder = state.inner().clone();
     blocking(move || {
+        let _gate = builder.idle()?;
         let r = Recipe::load(&path)?;
         r.validate()?;
         let mut s = Settings::load();
@@ -139,19 +145,21 @@ pub async fn select_pack(path: PathBuf) -> Result<PackView, String> {
 }
 
 #[tauri::command]
-pub async fn open_recipe(app: AppHandle) -> Result<Option<PackView>, String> {
+pub async fn open_recipe(app: AppHandle, state: State<'_, Builder>) -> Result<Option<PackView>, String> {
     use tauri_plugin_dialog::DialogExt;
     let picked =
         app.dialog().file().add_filter("Pip recipe", &["toml"]).set_title("Open a recipe").blocking_pick_file();
     let Some(file) = picked else { return Ok(None) };
     let path = file.into_path().map_err(|e| e.to_string())?;
-    select_pack(path).await.map(Some)
+    select_pack(state, path).await.map(Some)
 }
 
 /// Make an empty recipe in Pip's packs folder and open it.
 #[tauri::command]
-pub async fn new_pack() -> Result<PackView, String> {
-    blocking(|| {
+pub async fn new_pack(state: State<'_, Builder>) -> Result<PackView, String> {
+    let builder = state.inner().clone();
+    blocking(move || {
+        let _gate = builder.idle()?;
         let dir = config::config_dir()?.join("packs");
         std::fs::create_dir_all(&dir)?;
         let (name, path) = (1..)
@@ -195,8 +203,10 @@ pub async fn setup() -> Result<SetupInfo, String> {
 }
 
 #[tauri::command]
-pub async fn choose_instance(instance: String) -> Result<SetupInfo, String> {
+pub async fn choose_instance(state: State<'_, Builder>, instance: String) -> Result<SetupInfo, String> {
+    let builder = state.inner().clone();
     blocking(move || {
+        let _gate = builder.idle()?;
         let i = Instance::find(Some(&instance))?;
         if !i.is_new_vegas() {
             bail!("{instance} is not a New Vegas instance");
@@ -259,8 +269,10 @@ pub async fn plugins() -> Result<PluginsView, String> {
 
 /// Write the load order again. Installs nothing and switches no mods.
 #[tauri::command]
-pub async fn fix_load_order() -> Result<PluginsView, String> {
-    blocking(|| {
+pub async fn fix_load_order(state: State<'_, Builder>) -> Result<PluginsView, String> {
+    let builder = state.inner().clone();
+    blocking(move || {
+        let _gate = builder.idle()?;
         let s = Settings::load();
         let inst = s.instance()?;
         apply::fix_order(&inst, &Options { profile: s.profile.clone(), ..Default::default() })?;
@@ -270,8 +282,10 @@ pub async fn fix_load_order() -> Result<PluginsView, String> {
 }
 
 #[tauri::command]
-pub async fn set_enabled(name: String, enabled: bool) -> Result<PackView, String> {
+pub async fn set_enabled(state: State<'_, Builder>, name: String, enabled: bool) -> Result<PackView, String> {
+    let builder = state.inner().clone();
     blocking(move || {
+        let _gate = builder.idle()?;
         let s = Settings::load();
         let path = s.current()?;
         recipe::set_enabled(&path, &name, enabled)?;
@@ -281,8 +295,10 @@ pub async fn set_enabled(name: String, enabled: bool) -> Result<PackView, String
 }
 
 #[tauri::command]
-pub async fn mark_step(name: String, done: bool) -> Result<PackView, String> {
+pub async fn mark_step(state: State<'_, Builder>, name: String, done: bool) -> Result<PackView, String> {
+    let builder = state.inner().clone();
     blocking(move || {
+        let _gate = builder.idle()?;
         let s = Settings::load();
         apply::mark_step(&s.instance()?, &name, done)?;
         pack_view(&s, &s.current()?)
@@ -358,8 +374,10 @@ pub struct InstallResult {
 
 /// Plan (when the recipe changed since its lock), then download and install.
 #[tauri::command]
-pub async fn install(app: AppHandle) -> Result<InstallResult, String> {
+pub async fn install(app: AppHandle, state: State<'_, Builder>) -> Result<InstallResult, String> {
+    let builder = state.inner().clone();
     blocking(move || {
+        let _gate = builder.idle()?;
         let s = Settings::load();
         let path = s.current()?;
         let inst = s.instance()?;
@@ -382,13 +400,9 @@ pub async fn install(app: AppHandle) -> Result<InstallResult, String> {
             .mods
             .iter()
             .filter(|m| m.enabled && m.target != Target::Manual)
-            .flat_map(|m| &m.files)
-            .filter(|f| f.local.is_none())
-            .filter(|f| {
-                let have = std::fs::metadata(inst.downloads_dir.join(&f.file_name)).ok().map(|m| m.len());
-                !matches!((have, f.size), (Some(h), Some(s)) if h == s) && !matches!((have, f.size), (Some(_), None))
-            })
-            .filter_map(|f| f.size)
+            .flat_map(|m| m.files.iter().map(move |f| (m, f)))
+            .filter(|(m, f)| f.local.is_none() && !apply::archive_cached(m, f, &inst))
+            .filter_map(|(_, f)| f.size)
             .sum();
         let remote = Reporting {
             nexus,
@@ -413,8 +427,13 @@ pub async fn install(app: AppHandle) -> Result<InstallResult, String> {
 /// Start New Vegas through MO2: the patched FalloutNV.exe loads xNVSE by
 /// itself; before the 4GB patch, nvse_loader.exe does.
 #[tauri::command]
-pub async fn play() -> Result<(), String> {
-    blocking(|| {
+pub async fn play(state: State<'_, Builder>) -> Result<(), String> {
+    let builder = state.inner().clone();
+    blocking(move || {
+        let _gate = builder.exclusive()?;
+        if let Some(why) = mo2::busy() {
+            bail!("{why}.");
+        }
         let s = Settings::load();
         let inst = s.instance()?;
         let setup = view::setup(&inst, s.profile.as_deref())?;
@@ -465,4 +484,28 @@ pub async fn folders() -> Result<Folders, String> {
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packs_from_refuses_interrupted_swap_journal() {
+        let t = tempfile::tempdir().unwrap();
+        let inst_dir = t.path().join("MO2");
+        std::fs::create_dir_all(inst_dir.join("pip")).unwrap();
+        std::fs::write(inst_dir.join("ModOrganizer.ini"), "[General]\ngameName=New Vegas\n").unwrap();
+        std::fs::write(inst_dir.join("pip/pending-mod-install.json"), "{}").unwrap();
+        let recipe = t.path().join("pack.toml");
+        std::fs::write(&recipe, "[pack]\nname = \"Pack\"\n").unwrap();
+        let settings = Settings {
+            packs: vec![recipe.clone()],
+            current: Some(recipe),
+            instance: Some(inst_dir.to_string_lossy().into_owned()),
+            profile: None,
+        };
+        let err = format!("{:#}", packs_from(&settings).unwrap_err());
+        assert!(err.contains("interrupted mod installation"), "{err}");
+    }
 }

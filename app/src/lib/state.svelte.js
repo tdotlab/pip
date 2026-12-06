@@ -74,13 +74,16 @@ function applyPack(view) {
 }
 
 export async function loadAll() {
-  await guard(async () => {
-    const [p, s, packs] = await Promise.all([backend.loadPack(), backend.setup(), backend.listPacks()]);
-    if (p) applyPack(p);
-    else pack.loaded = true;
-    applySetup(s);
-    app.packs = packs;
-  });
+  const [p, s, packs] = await Promise.allSettled([backend.loadPack(), backend.setup(), backend.listPacks()]);
+  if (s.status === "fulfilled") applySetup(s.value);
+  else app.error ??= String(s.reason?.message ?? s.reason);
+  if (p.status === "fulfilled" && p.value) applyPack(p.value);
+  else {
+    pack.loaded = true;
+    if (p.status === "rejected") app.error ??= String(p.reason?.message ?? p.reason);
+  }
+  if (packs.status === "fulfilled") app.packs = packs.value;
+  else app.error ??= String(packs.reason?.message ?? packs.reason);
   refreshNexus();
   refreshPlugins();
 }
@@ -251,6 +254,8 @@ export async function openFolder(which) {
 
 let pendingUserText = "";
 let deciding = false;
+let checkRetryTimer = null;
+let watcherStarted = false;
 
 export const USAGE_URL = "https://chatgpt.com/settings/usage";
 export const EFFORTS = ["low", "medium", "high"];
@@ -260,7 +265,26 @@ export async function initBuilder() {
   await refreshAccount();
   await loadThreads();
   await checkProposal();
+  startProposalWatcher();
   builder.ready = true;
+}
+
+function startProposalWatcher() {
+  if (watcherStarted || typeof window === "undefined") return;
+  watcherStarted = true;
+  const sync = async () => {
+    if (!pack.path || builder.working || deciding) return;
+    try {
+      const peek = await backend.proposalPeek();
+      if ((peek ?? null) !== (pack.proposal?.revision ?? null)) {
+        await checkProposal();
+      }
+    } catch {
+      // Ignore transient peek errors; the next poll or focus retries.
+    }
+  };
+  setInterval(sync, 4000);
+  window.addEventListener("focus", sync);
 }
 
 /** Read the sign-in state; load the models the first time it is usable. */
@@ -329,8 +353,24 @@ export function newThread() {
 
 /** Ask the shell whether Builder left an edit waiting; show it in the list and its turn. */
 async function checkProposal() {
-  pack.proposal = (await guard(backend.proposalCheck)) ?? null;
-  attachProposal();
+  if (checkRetryTimer) {
+    clearTimeout(checkRetryTimer);
+    checkRetryTimer = null;
+  }
+  try {
+    pack.proposal = (await backend.proposalCheck()) ?? null;
+    attachProposal();
+  } catch (e) {
+    const msg = String(e?.message ?? e);
+    if (msg.toLowerCase().includes("in progress")) {
+      checkRetryTimer = setTimeout(() => {
+        checkRetryTimer = null;
+        checkProposal();
+      }, 2000);
+    } else {
+      app.error = msg;
+    }
+  }
 }
 
 function attachProposal() {
@@ -500,16 +540,30 @@ function onMessage(msg) {
 /** Accept or discard Builder's pending change to the list. */
 export async function decide(turn, accept) {
   if (!pack.proposal || deciding) return;
+  const revision = pack.proposal.revision;
   deciding = true;
-  const view = await guard(accept ? backend.proposalAccept : backend.proposalDiscard);
+  const view = await guard(() => (accept ? backend.proposalAccept(revision) : backend.proposalDiscard(revision)));
   deciding = false;
-  if (!view) return;
+  if (!view) {
+    await checkProposal();
+    return;
+  }
   applyPack(view);
   pack.proposal = null;
   for (const t of builder.turns) {
     if (t.approval?.state !== "pending") continue;
     t.approval.state = accept ? "accepted" : "declined";
   }
+}
+
+/** Move a corrupt saved proposal aside and refresh the proposal state. */
+export async function setAside() {
+  if (!pack.proposal || deciding) return;
+  const revision = pack.proposal.revision;
+  deciding = true;
+  await guard(() => backend.proposalSetAside(revision));
+  deciding = false;
+  await checkProposal();
 }
 
 export function findPendingTurn() {

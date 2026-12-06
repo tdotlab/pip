@@ -171,9 +171,18 @@ export async function openUrl(url) {
 // Builder changes the list by editing the recipe. The shell keeps the recipe
 // as it was before the turn (builder_send takes the copy), and afterwards
 // reports the difference as a proposal:
-// { threadId, adds: [{ after, mod }], removes, changes: [{ name, what }], error }.
+// { id, revision, threadId, packChanges, adds: [{ after, mod }], removes, changes: [{ name, what }], canAccept, corrupt, error }.
 
-let mockProposal = { threadId: "thr_visuals", ...proposalVisuals, error: null };
+let mockProposal = {
+  id: "prop_mock",
+  revision: "prop_mock:mock",
+  threadId: "thr_visuals",
+  packChanges: [],
+  ...proposalVisuals,
+  canAccept: true,
+  corrupt: false,
+  error: null,
+};
 
 /** After a Builder turn: what it changed, or null. */
 export async function proposalCheck() {
@@ -181,9 +190,15 @@ export async function proposalCheck() {
   return structuredClone(mockProposal);
 }
 
+/** Current snapshot revision if one exists, or null. */
+export async function proposalPeek() {
+  if (inApp) return invoke("proposal_peek");
+  return mockProposal?.revision ?? null;
+}
+
 /** Keep Builder's edit. Resolves to the pack as it now is. */
-export async function proposalAccept() {
-  if (inApp) return invoke("proposal_accept");
+export async function proposalAccept(revision) {
+  if (inApp) return invoke("proposal_accept", { revision });
   if (mockProposal) {
     for (const a of mockProposal.adds) {
       const at = a.after == null ? -1 : mock.mods.findIndex((m) => m.name === a.after);
@@ -196,8 +211,14 @@ export async function proposalAccept() {
 }
 
 /** Put the recipe back as it was before Builder's turn. */
-export async function proposalDiscard() {
-  if (inApp) return invoke("proposal_discard");
+export async function proposalDiscard(revision) {
+  if (inApp) return invoke("proposal_discard", { revision });
   mockProposal = null;
   return structuredClone(mock);
+}
+
+/** Move a corrupt saved proposal aside. */
+export async function proposalSetAside(revision) {
+  if (inApp) return invoke("proposal_set_aside", { revision });
+  mockProposal = null;
 }

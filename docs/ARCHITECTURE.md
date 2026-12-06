@@ -59,11 +59,18 @@ Conversations are sent whole each time (`store: false`). Events are
 `{method, params}`: `turn/started`, `item/started`, deltas, `item/completed`,
 `error`, `turn/completed`, and two `account/*` events.
 
-Before each turn the shell snapshots the recipe text in memory, and after
-`turn/completed` `proposal_check` diffs the file against it (`recipe::diff`:
-adds with their position, removes, changes in plain words). Accept drops the
-snapshot; Discard writes it back. While a proposal waits, the mod list, manual
-steps and Install are locked.
+Before a turn the shell saves and flushes the original recipe, path and thread in
+`%APPDATA%\pip\builder\proposal.json`. `proposal_check` diffs the recipe against
+it after the turn; Accept removes the snapshot and Discard restores it first.
+An unchanged recipe clears the snapshot. The snapshot survives a process exit
+and is reloaded on the next start; an unreadable snapshot fails closed.
+
+Desktop pack mutations and Builder use an OS file lock across processes. A turn
+holds it until all edits end; install and pack switches hold it for their whole
+operation and refuse while a snapshot exists. Recipe toggles, instance changes,
+manual steps and load-order repair use the same gate. This coordinates Pip
+desktop instances, not the separate CLI or arbitrary external editors. Recipe
+edits are still visible on disk before approval.
 
 ## pip-core modules
 
@@ -78,7 +85,7 @@ steps and Install are locked.
 | `fomod` | Parse `ModuleConfig.xml` (UTF-8/UTF-16), resolve choices (recipe choices, else Required/Recommended defaults), evaluate flag/file dependencies (version ones are assumed met), copy files by priority. |
 | `plugins` | Read plugin headers (esplugin), order plugins (base masters, masters, then the rest; stable topological sort over the user's existing order), check masters and limits, and the file date each load order position gets. |
 | `mo2` | Find and read instances (`ModOrganizer.ini`, Qt INI values), parse/merge/write `modlist.txt`, `plugins.txt`, `loadorder.txt`, `meta.ini`, download `.meta`; detect a running MO2 or game. |
-| `apply` | The only writer. Order per run: refuse if MO2 or the game runs; for each changed mod fetch, unpack to `pip/staging`, build the folder, swap it into `mods/`; copy game-root files with backup; save state after each mod; back up the profile; merge the modlist; rewrite plugin files and date the plugins to match; run the check. `fix_order()` does only the profile backup, the plugin files, the dates and the check. Also `health()` for `pipmod check` and `single_archive_lock()` for `pipmod install`. |
+| `apply` | The only writer. It validates lock mod folder names, relative subdirs, remote archive names, and local archive digests before work; fetches into `pip/cache` keyed by source identity and checked against a saved SHA-256, and publishes non-authoritative collision-safe copies (with Nexus `.meta`) into MO2's `downloads/`; unpacks to `pip/staging`; prepares replacements on the mods volume and retains old managed folders in `.pip-mod-backups` beside `mods/`; then copies game-root files with backup, saves state, backs up and updates the profile, and checks plugins. `fix_order()` repairs the profile order, and `apply()`, `fix_order()`, and `health()` all fail closed if `pip/pending-mod-install.json` is present. |
 | `view` | Read-only views for the app: the pack with each mod's install status, the load order with where each plugin comes from and whether `fix_order` would help, setup facts (game, 4GB patch, MO2, xNVSE). |
 | `paths` | Case-insensitive path lookup and merge, path safety. |
 
@@ -88,6 +95,13 @@ steps and Install are locked.
 (for game-root mods) the files it placed. `pip/backups/<timestamp>/` holds the
 profile files, any folder or game file Pip replaced, and `plugin-dates.json` when
 it changed plugin dates. `pip/staging/` is scratch and is removed after a run.
+Remote archives are kept in source-keyed `pip/cache/` (SHA-256 verified) and also
+published to MO2's `downloads/` as collision-safe copies (`.pip-{n}` on name
+conflict) with Nexus `.meta` files. Existing downloads are never overwritten
+and are reused only when a lock supplies a matching SHA-256.
+Old managed mod folders are kept separately in `.pip-mod-backups/` beside the
+configured mods directory; the app does not yet offer a cleanup or restore UI.
+Local archive locks include SHA-256, so older locks without it must be replanned.
 
 ## Modlist placement
 

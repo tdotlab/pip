@@ -173,9 +173,12 @@ pub fn detect(extracted: &Path, subdir: Option<&str>) -> Result<(Layout, Vec<Str
 /// For game-root installs (xNVSE): the folder holding the exe/dll files.
 pub fn detect_game_root(extracted: &Path, subdir: Option<&str>) -> Result<PathBuf> {
     let mut cur = match subdir {
-        Some(s) => crate::paths::find_ci(extracted, s)
-            .filter(|p| p.is_dir())
-            .ok_or_else(|| anyhow::anyhow!("subdir \"{s}\" not found"))?,
+        Some(s) => {
+            crate::paths::check_relative(s)?;
+            crate::paths::find_ci(extracted, s)
+                .filter(|p| p.is_dir())
+                .ok_or_else(|| anyhow::anyhow!("subdir \"{s}\" not found"))?
+        }
         None => extracted.to_path_buf(),
     };
     for _ in 0..8 {
@@ -296,6 +299,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         package(t.path(), "A.fomod", &[("fomod/script.cs", b"x"), ("a.esp", b"x")]);
         assert!(detect(t.path(), Some("A.fomod")).is_err());
+    }
+
+    #[test]
+    fn detect_game_root_rejects_unsafe_subdir() {
+        let t = tempfile::tempdir().unwrap();
+        let err = detect_game_root(t.path(), Some("../outside")).unwrap_err().to_string();
+        assert!(err.contains("unsafe path"), "{err}");
+        assert!(detect_game_root(t.path(), Some("C:\\Windows")).is_err());
     }
 
     #[test]

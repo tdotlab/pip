@@ -40,8 +40,10 @@ pub fn run() {
             builder::builder_send,
             builder::builder_stop,
             builder::proposal_check,
+            builder::proposal_peek,
             builder::proposal_accept,
             builder::proposal_discard,
+            builder::proposal_set_aside,
             builder::open_url,
         ])
         .build(tauri::generate_context!())
