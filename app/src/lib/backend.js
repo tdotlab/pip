@@ -85,11 +85,18 @@ export async function nexus() {
   return { connected: true, via: "MO2", name: "you", premium: true, error: null };
 }
 
-/** The load order and its check: { profile, plugins: [{ name, from, masters, active, master }], problems, warnings }. */
+/** The load order and its check: { profile, plugins: [{ name, from, masters, active, master }], problems, fixable, warnings }. */
 export async function plugins() {
   if (inApp) return invoke("plugins");
   await wait(300);
   return structuredClone(mockPlugins);
+}
+
+/** Write the load order again (masters first). Resolves like `plugins`. */
+export async function fixLoadOrder() {
+  if (inApp) return invoke("fix_load_order");
+  await wait(300);
+  return { ...structuredClone(mockPlugins), problems: [], fixable: false };
 }
 
 export async function setEnabled(name, enabled) {

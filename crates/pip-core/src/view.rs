@@ -233,6 +233,8 @@ pub struct PluginsView {
     pub plugins: Vec<PluginRow>,
     /// One line per problem; empty when the load order is consistent.
     pub problems: Vec<String>,
+    /// `apply::fix_order` would clear at least one of the problems.
+    pub fixable: bool,
     pub warnings: Vec<String>,
 }
 
@@ -274,8 +276,16 @@ pub fn plugins(inst: &Instance, profile: Option<&str>) -> Result<PluginsView> {
         profile: health.profile,
         plugins: rows,
         problems: problem_lines(&health.plugins),
+        fixable: fixable(&health.plugins),
         warnings: health.warnings,
     })
+}
+
+/// Whether writing the load order again would help: a master in the wrong
+/// place, or an installed official DLC that is not ticked.
+fn fixable(c: &CheckReport) -> bool {
+    !c.misordered.is_empty()
+        || c.inactive_masters.iter().any(|(_, m)| BASE_MASTERS.iter().any(|b| b.eq_ignore_ascii_case(m)))
 }
 
 pub fn problem_lines(c: &CheckReport) -> Vec<String> {

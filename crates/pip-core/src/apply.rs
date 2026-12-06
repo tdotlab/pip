@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -322,11 +323,110 @@ pub fn collect_plugins(
     (infos, bad)
 }
 
+/// A plugin's date before Pip changed it, kept in the backup.
+#[derive(Debug, Serialize, Deserialize)]
+struct OldDate {
+    path: PathBuf,
+    /// Seconds since 1970-01-01 UTC.
+    modified: i64,
+}
+
+fn unix_seconds(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    }
+}
+
+/// Give each plugin file the date that matches its place in the load order,
+/// as MO2 does when it launches the game (see `plugins`). This reaches
+/// plugins Pip did not install, game Data included, and changes nothing but
+/// the dates; the old ones go into the backup first. Returns how many moved.
+fn date_plugins(order: &[String], infos: &HashMap<String, PluginInfo>, backup: &Path) -> Result<usize> {
+    let mut changes = Vec::new();
+    let mut old = Vec::new();
+    for (i, name) in order.iter().enumerate() {
+        let Some(info) = infos.get(&name.to_lowercase()) else { continue };
+        let have = fs::metadata(&info.path)
+            .and_then(|m| m.modified())
+            .with_context(|| format!("reading the date of {}", info.path.display()))?;
+        let want = plugins::file_time(i);
+        if have != want {
+            old.push(OldDate { path: info.path.clone(), modified: unix_seconds(have) });
+            changes.push((info.path.clone(), want));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    fs::create_dir_all(backup)?;
+    fs::write(backup.join("plugin-dates.json"), serde_json::to_string_pretty(&old)? + "\n")?;
+    for (path, want) in &changes {
+        plugins::set_modified(path, *want).with_context(|| {
+            format!("setting the date of {}; close the game and Mod Organizer, then try again", path.display())
+        })?;
+    }
+    Ok(changes.len())
+}
+
+/// A backup folder nothing has used yet.
+fn new_backup_dir(inst: &Instance) -> PathBuf {
+    let root = inst.pip_dir().join("backups");
+    let stamp = crate::paths::timestamp();
+    let mut dir = root.join(&stamp);
+    let mut n = 1;
+    while dir.exists() {
+        n += 1;
+        dir = root.join(format!("{stamp}-{n}"));
+    }
+    dir
+}
+
+/// Refuse to touch anything Pip must not: another game's instance, or one
+/// that MO2 or the game has open.
+fn writable(inst: &Instance, opts: &Options) -> Result<()> {
+    // No override: New Vegas files (and xNVSE in the game folder) never
+    // belong in another game's instance.
+    if !inst.is_new_vegas() {
+        bail!(
+            "{} is a {} instance, not New Vegas; Pip only installs into New Vegas (or TTW) instances",
+            inst.base_dir.display(),
+            inst.game_name.as_deref().unwrap_or("unknown-game")
+        );
+    }
+    if !opts.force
+        && !opts.dry_run
+        && !cfg!(test)
+        && let Some(why) = mo2::busy()
+    {
+        bail!(why);
+    }
+    Ok(())
+}
+
+/// Repair the load order without installing or switching any mod: masters go
+/// first, the official DLC is ticked, and the plugin files are dated to match.
+pub fn fix_order(inst: &Instance, opts: &Options) -> Result<Report> {
+    writable(inst, opts)?;
+    let profile = inst.profile(opts.profile.as_deref())?;
+    let mut report = Report { dry_run: opts.dry_run, profile: profile.name.clone(), ..Default::default() };
+    if opts.dry_run {
+        report.notes.push("dry run: nothing was written".into());
+        return Ok(report);
+    }
+    let backup = new_backup_dir(inst);
+    profile.backup(&backup.join("profile"))?;
+    report.backup = Some(backup.clone());
+    update_plugins(inst, &profile, &profile.modlist()?, &[], &backup, &mut report)?;
+    Ok(report)
+}
+
 fn update_plugins(
     inst: &Instance,
     profile: &Profile,
     modlist: &[mo2::ModlistEntry],
     pip_mods: &[&LockedMod],
+    backup: &Path,
     report: &mut Report,
 ) -> Result<()> {
     let (infos, bad) = collect_plugins(inst, modlist);
@@ -360,6 +460,12 @@ fn update_plugins(
     active.extend(pip_plugins);
     let active_in_order: Vec<String> = full.iter().filter(|n| active.contains(&n.to_lowercase())).cloned().collect();
     profile.write_plugins(&active_in_order, &full)?;
+    let dated = date_plugins(&full, &infos, backup)?;
+    if dated > 0 {
+        report
+            .notes
+            .push(format!("dated {dated} plugin file(s) to match the load order; the old dates are in the backup"));
+    }
     let mut check = plugins::check(&active_in_order, &infos);
     check.unreadable.extend(bad);
     report.load_order = active_in_order;
@@ -368,26 +474,14 @@ fn update_plugins(
 }
 
 pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, log: &dyn Fn(&str)) -> Result<Report> {
-    // No override: New Vegas files (and xNVSE in the game folder) never
-    // belong in another game's instance.
-    if !inst.is_new_vegas() {
-        bail!(
-            "{} is a {} instance, not New Vegas; Pip only installs into New Vegas (or TTW) instances",
-            inst.base_dir.display(),
-            inst.game_name.as_deref().unwrap_or("unknown-game")
-        );
-    }
-    if !opts.force && !opts.dry_run && !cfg!(test) && mo2::mo2_running() {
-        bail!("Mod Organizer 2 is running; close it first (it rewrites profile files on exit)");
-    }
+    writable(inst, opts)?;
     let profile = inst.profile(opts.profile.as_deref())?;
     let mut report = Report { dry_run: opts.dry_run, profile: profile.name.clone(), ..Default::default() };
     if lock.mods.iter().any(|m| m.target == Target::GameRoot) && inst.game_path.is_none() {
         bail!("this pack installs into the game folder, but the instance has no gamePath");
     }
     let mut state = State::load(inst)?;
-    let stamp = crate::paths::timestamp();
-    let backup = inst.pip_dir().join("backups").join(&stamp);
+    let backup = new_backup_dir(inst);
     let staging_root = inst.pip_dir().join("staging");
     let in_lock: HashSet<String> = lock.mods.iter().map(|m| m.name.to_lowercase()).collect();
     // Mods an earlier run installed that have left the pack.
@@ -524,7 +618,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
     }
     let modlist = mo2::merge_modlist(&profile.modlist()?, &managed, &previously);
     profile.write_modlist(&modlist)?;
-    update_plugins(inst, &profile, &modlist, &data_mods, &mut report)?;
+    update_plugins(inst, &profile, &modlist, &data_mods, &backup, &mut report)?;
     if !opts.partial {
         state.pack = Some(lock.pack.clone());
     }
@@ -815,6 +909,87 @@ pub(crate) mod tests {
         assert!(rep.check.as_ref().unwrap().is_clean(), "{:?}", rep.check);
         let again = apply(&lock, &inst, &FakeRemote::default(), &opts, &|_| {}).unwrap();
         assert!(!again.notes.iter().any(|n| n.contains("official DLC")), "{again:?}");
+    }
+
+    /// Every plugin in `loadorder.txt` carries the date MO2 would give it.
+    fn assert_dated(inst: &Instance) {
+        let profile = inst.profile(None).unwrap();
+        let (infos, _) = collect_plugins(inst, &profile.modlist().unwrap());
+        for (i, name) in profile.load_order().unwrap().iter().enumerate() {
+            let path = &infos[&name.to_lowercase()].path;
+            assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), plugins::file_time(i), "{name}");
+        }
+    }
+
+    /// The real case: an author's master dated 1999 is older than the DLC, so
+    /// MO2 puts it right after FalloutNV.esm unless the dates agree with the
+    /// load order.
+    #[test]
+    fn dates_plugins_to_match_the_load_order_and_remembers_the_old_ones() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let dlc = t.path().join("game/Data/DeadMoney.esm");
+        write_plugin(&dlc, true, &["FalloutNV.esm"]);
+        let a = t.path().join("m.zip");
+        make_zip(&a, &[("Old.esm", &plugin_bytes(true, &["FalloutNV.esm"]))]);
+        let lock = single_archive_lock(&a, "Old", BTreeMap::new(), None).unwrap();
+        // 1998-12-31, on a read-only file, as some archives unpack.
+        let ancient = UNIX_EPOCH + std::time::Duration::from_secs(915_062_400);
+        let user = inst.mods_dir.join("User Mod/User.esp");
+        plugins::set_modified(&user, ancient).unwrap();
+        let mut perms = fs::metadata(&user).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&user, perms.clone()).unwrap();
+
+        let opts = Options { partial: true, ..Default::default() };
+        let rep = apply(&lock, &inst, &FakeRemote::default(), &opts, &|_| {}).unwrap();
+        assert_dated(&inst);
+        assert!(fs::metadata(&dlc).unwrap().modified().unwrap() < fs::metadata(&user).unwrap().modified().unwrap());
+        assert!(fs::metadata(&user).unwrap().permissions().readonly());
+        let saved = fs::read_to_string(rep.backup.unwrap().join("plugin-dates.json")).unwrap();
+        let saved: Vec<OldDate> = serde_json::from_str(&saved).unwrap();
+        assert!(saved.iter().any(|d| d.path.ends_with("User.esp") && d.modified == 915_062_400), "{saved:?}");
+
+        // Nothing moves the second time, so no new record and no note.
+        let again = apply(&lock, &inst, &FakeRemote::default(), &opts, &|_| {}).unwrap();
+        assert!(!again.notes.iter().any(|n| n.starts_with("dated ")), "{again:?}");
+        assert!(!again.backup.unwrap().join("plugin-dates.json").exists());
+
+        // Windows will not delete a read-only file.
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&user, perms).unwrap();
+    }
+
+    #[test]
+    fn fix_order_repairs_the_order_without_touching_mods() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        write_plugin(&t.path().join("game/Data/DeadMoney.esm"), true, &["FalloutNV.esm"]);
+        write_plugin(&inst.mods_dir.join("User Mod/Core.esm"), true, &["FalloutNV.esm", "DeadMoney.esm"]);
+        write_plugin(&inst.mods_dir.join("User Mod/Spare.esp"), false, &["FalloutNV.esm"]);
+        let profile = inst.profile(None).unwrap();
+        // What MO2 leaves behind: the mod's master ahead of the DLC it needs.
+        let wrong = ["FalloutNV.esm", "Core.esm", "DeadMoney.esm", "User.esp", "Spare.esp"].map(String::from);
+        let ticked = ["FalloutNV.esm", "Core.esm", "DeadMoney.esm", "User.esp"].map(String::from);
+        profile.write_plugins(&ticked, &wrong).unwrap();
+        let modlist = fs::read_to_string(profile.modlist_path()).unwrap();
+        assert!(!health(&inst, None).unwrap().plugins.misordered.is_empty());
+        assert!(crate::view::plugins(&inst, None).unwrap().fixable);
+
+        let rep = fix_order(&inst, &Options::default()).unwrap();
+        assert!(!crate::view::plugins(&inst, None).unwrap().fixable);
+        assert_eq!(
+            profile.load_order().unwrap(),
+            vec!["FalloutNV.esm", "DeadMoney.esm", "Core.esm", "User.esp", "Spare.esp"]
+        );
+        // Ticks stay as they were; mods are not switched.
+        assert_eq!(profile.active_plugins().unwrap(), vec!["FalloutNV.esm", "DeadMoney.esm", "Core.esm", "User.esp"]);
+        assert_eq!(fs::read_to_string(profile.modlist_path()).unwrap(), modlist);
+        assert_dated(&inst);
+        assert!(health(&inst, None).unwrap().plugins.is_clean());
+        let old = fs::read_to_string(rep.backup.unwrap().join("profile/loadorder.txt")).unwrap();
+        assert!(old.contains("Core.esm\r\nDeadMoney.esm"), "{old}");
     }
 
     #[test]

@@ -34,6 +34,25 @@ the recipe are disabled, not deleted.
 in recipe order, move only what must move for masters. A recipe's order is the
 author's intent.
 
+**Pip dates plugin files to match the load order.** New Vegas goes by file
+modification times, and MO2 2.5.2 sets them from its load order on every game
+launch (day N after 2000-01-01 for the Nth plugin, `pluginlist.cpp`). Writing
+only `loadorder.txt` and `plugins.txt` did not hold: Interior Lighting Overhaul
+ships masters dated 1999, older than the DLC they need, and they came back above
+it after MO2 had run. So Pip writes MO2's own dates after writing the lists. It
+reaches every plugin in the order, the person's own mods and the game's Data
+folder included, changes only the date, and records the old ones in
+`plugin-dates.json` in the backup. It refuses while MO2 or the game runs.
+
+**Repairing the order is its own command.** `pipmod sort` and the app's "Fix load
+order" rewrite the profile's plugin files and dates and nothing else. Re-running
+`apply` also repairs the order, but it brings the mod list in line with a recipe
+too, which is the wrong side effect when the person only wants the order fixed.
+
+**The app abbreviates account details.** The ChatGPT email is shown shortened and
+folders under the Windows user as `%LOCALAPPDATA%` and the like, so the window
+can be screen-shared. The Nexus account name still shows.
+
 **Pip writes MO2's files; it does not drive MO2.** MO2 has no command line
 for installing, and its plugin API (`installMod`) opens the same install dialogs
 and FOMOD wizard a person clicks through, so recipe choices could not reach it.

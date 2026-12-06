@@ -222,14 +222,35 @@ pub fn quiet_command(program: &str) -> std::process::Command {
 /// True when ModOrganizer.exe is running. MO2 rewrites profile files on
 /// exit, so writing them while it runs loses the changes.
 pub fn mo2_running() -> bool {
+    running("ModOrganizer.exe")
+}
+
+/// True when New Vegas (or TTW) is running, with or without MO2. It holds its
+/// plugins open, so neither their dates nor the files can be changed safely.
+pub fn game_running() -> bool {
+    running("FalloutNV.exe")
+}
+
+fn running(image: &str) -> bool {
     if !cfg!(windows) {
         return false;
     }
     quiet_command("tasklist")
-        .args(["/FI", "IMAGENAME eq ModOrganizer.exe", "/NH"])
+        .args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("modorganizer.exe"))
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains(&image.to_ascii_lowercase()))
         .unwrap_or(false)
+}
+
+/// Why the profile and plugins must not be written right now, if anything.
+pub fn busy() -> Option<&'static str> {
+    if mo2_running() {
+        Some("Mod Organizer 2 is running; close it first (it rewrites profile files on exit)")
+    } else if game_running() {
+        Some("Fallout: New Vegas is running; close it first")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]

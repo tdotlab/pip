@@ -1,16 +1,24 @@
-//! Plugin files (.esm/.esp): headers, load order, and sanity checks.
+//! Plugin files (.esm/.esp): headers, load order, file dates, and sanity
+//! checks.
 //!
 //! New Vegas loads master-flagged files before the rest, and every plugin
 //! must load after its masters. Pip keeps the user's existing order where it
 //! can, appends new plugins in recipe order, and then fixes only what has to
 //! move (a stable topological sort). It is not LOOT; it never reorders on
 //! taste, only on hard requirements.
+//!
+//! The order is also recorded in the plugin files' modification times, which
+//! is what the game goes by. MO2 rewrites them from its load order on every
+//! launch and, reading a profile, can take its order from them, so writing
+//! `loadorder.txt` alone does not hold: a mod that ships a plugin dated 1999
+//! jumps back above the DLC.
 
 use anyhow::{Context, Result};
 use esplugin::{GameId, ParseOptions, Plugin};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Vanilla masters in the order the game expects them.
 pub const BASE_MASTERS: &[&str] = &[
@@ -69,6 +77,27 @@ pub fn list_in(dir: &Path) -> Vec<PathBuf> {
         .unwrap_or_default();
     v.sort();
     v
+}
+
+/// The date MO2 gives the plugin at `position` (counted over the whole load
+/// order, ticked or not): 2000-01-01 00:00 UTC plus one day per place.
+pub fn file_time(position: usize) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(946_684_800 + position as u64 * 86_400)
+}
+
+/// Set a file's modification time and nothing else. Works on read-only files
+/// on Windows, where only the right to write attributes is asked for.
+pub fn set_modified(path: &Path, to: SystemTime) -> std::io::Result<()> {
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        o.access_mode(FILE_WRITE_ATTRIBUTES);
+    }
+    #[cfg(not(windows))]
+    o.write(true);
+    o.open(path)?.set_modified(to)
 }
 
 /// Order `plugins` (case-insensitive names). `preferred` is the starting
@@ -206,6 +235,14 @@ pub(crate) mod tests {
             is_master,
             masters: masters.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn dates_match_mo2s_formula() {
+        // MO2: FILETIME (145731 + n) days after 1601; Unix starts 11644473600 s later.
+        let secs = |n: usize| file_time(n).duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(secs(0), 145_731 * 86_400 - 11_644_473_600);
+        assert_eq!(secs(3) - secs(0), 3 * 86_400);
     }
 
     #[test]

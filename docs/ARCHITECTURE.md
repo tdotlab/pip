@@ -18,9 +18,9 @@ In a browser (`npm run dev`) it runs on mocks in `src/lib/mock/`, shaped like
 the real data; inside the app it talks to two real back ends.
 
 - `src/lib/backend.js` calls Tauri commands in `app/src-tauri/src/pack.rs`:
-  load and pick packs, setup facts, plugins, turn a mod on or off, mark a manual
-  step done, install (plan if the lock is stale, then `apply`, with
-  `install-progress` events), play through MO2. They call `pip-core` directly;
+  load and pick packs, setup facts, plugins, fix the load order, turn a mod on or
+  off, mark a manual step done, install (plan if the lock is stale, then `apply`,
+  with `install-progress` events), play through MO2. They call `pip-core` directly;
   read-only views come from `pip_core::view`. The app's own settings (current
   recipe, instance) are in `%APPDATA%\pip\desktop.json`.
 - `src/lib/agent.js` calls the `builder_*` and `proposal_*` commands and listens
@@ -76,18 +76,18 @@ steps and Install are locked.
 | `archive` | Unpack: zip natively (path-traversal safe), everything else through 7-Zip. |
 | `layout` | Decide what in an extracted archive is the Data root: a FOMOD, a `Data` folder, a single wrapper folder, or files as-is. Unpacks FOMM `.fomod` packages; refuses C# script installers unless `subdir` names a folder. |
 | `fomod` | Parse `ModuleConfig.xml` (UTF-8/UTF-16), resolve choices (recipe choices, else Required/Recommended defaults), evaluate flag/file dependencies (version ones are assumed met), copy files by priority. |
-| `plugins` | Read plugin headers (esplugin), order plugins (base masters, masters, then the rest; stable topological sort over the user's existing order), check masters and limits. |
-| `mo2` | Find and read instances (`ModOrganizer.ini`, Qt INI values), parse/merge/write `modlist.txt`, `plugins.txt`, `loadorder.txt`, `meta.ini`, download `.meta`; detect a running MO2. |
-| `apply` | The only writer. Order per run: refuse if MO2 runs; for each changed mod fetch, unpack to `pip/staging`, build the folder, swap it into `mods/`; copy game-root files with backup; save state after each mod; back up the profile; merge the modlist; rewrite plugin files; run the check. Also `health()` for `pipmod check` and `single_archive_lock()` for `pipmod install`. |
-| `view` | Read-only views for the app: the pack with each mod's install status, the load order with where each plugin comes from, setup facts (game, 4GB patch, MO2, xNVSE). |
+| `plugins` | Read plugin headers (esplugin), order plugins (base masters, masters, then the rest; stable topological sort over the user's existing order), check masters and limits, and the file date each load order position gets. |
+| `mo2` | Find and read instances (`ModOrganizer.ini`, Qt INI values), parse/merge/write `modlist.txt`, `plugins.txt`, `loadorder.txt`, `meta.ini`, download `.meta`; detect a running MO2 or game. |
+| `apply` | The only writer. Order per run: refuse if MO2 or the game runs; for each changed mod fetch, unpack to `pip/staging`, build the folder, swap it into `mods/`; copy game-root files with backup; save state after each mod; back up the profile; merge the modlist; rewrite plugin files and date the plugins to match; run the check. `fix_order()` does only the profile backup, the plugin files, the dates and the check. Also `health()` for `pipmod check` and `single_archive_lock()` for `pipmod install`. |
+| `view` | Read-only views for the app: the pack with each mod's install status, the load order with where each plugin comes from and whether `fix_order` would help, setup facts (game, 4GB patch, MO2, xNVSE). |
 | `paths` | Case-insensitive path lookup and merge, path safety. |
 
 ## On-disk state
 
 `<instance>/pip/state.json` records, per mod Pip installed, its fingerprint and
 (for game-root mods) the files it placed. `pip/backups/<timestamp>/` holds the
-profile files and any folder or game file Pip replaced. `pip/staging/` is
-scratch and is removed after a run.
+profile files, any folder or game file Pip replaced, and `plugin-dates.json` when
+it changed plugin dates. `pip/staging/` is scratch and is removed after a run.
 
 ## Modlist placement
 

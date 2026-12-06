@@ -116,6 +116,10 @@ The CLI was called `pipnv` during the live runs below.
 
 ## Unverified (check before trusting)
 
+- The load order fix: that real MO2 keeps Pip's order after opening and
+  launching now that Pip dates the plugin files (added 2026-12-05; offline tests
+  against MO2's formula, read from its source). Also `pipmod sort` and the app's
+  Fix load order against a real instance, and the refusal while the game runs.
 - An existing profile with the user's own mods (offline tests only).
 - Stability over a long session, and loading a save made with the full list
   (only an older save was loaded).
@@ -144,7 +148,8 @@ rewritten; the pack side has not changed since):
 
 - The pack, plugins, downloads and setup tabs show the real instance. The
   Plugins tab flagged Interior Lighting Overhaul's Core.esm loading above its
-  DLC masters after MO2 had run (cause unknown); Pip's next apply put it back.
+  DLC masters after MO2 had run; Pip's next apply put it back. The likely cause
+  is that mod's 1999 file date (see DECISIONS, plugin dates).
 - Turning a mod off writes one line to the recipe (comments and layout kept);
   Apply re-planned the stale lock against Nexus (about 30 s), disabled the mod
   in MO2 and the check passed. Turning it back on and applying again left the
@@ -160,6 +165,10 @@ Verified for the new Builder, 2026-12-05:
   turn with tool calls and a proposal, the usage-limit card, Setup.
 - Release build: starts signed out with no errors, `builder_models` refuses
   without a sign-in, `open_url` refuses a non-https address.
+
+Also on the browser mock, 2026-12-05: the plugin problem count on the tab, Fix
+load order from the banner and the top bar, the sign-in waiting state with Copy
+the link, and the shortened email and folders in Setup.
 
 Not checked:
 
@@ -188,6 +197,8 @@ against the real service:
 
 ## Next
 
+- On PipTest, with the game closed: run Fix load order or `pipmod sort`, launch
+  through MO2, and confirm the order survives.
 - Run UEESM Fixes; fetch the Stewie Tweaks preset through a `url` entry.
 - Show unknown file sizes as unknown in `plan` and say the total is partial.
 - Decide whether a recipe should be able to set INI values in the profile

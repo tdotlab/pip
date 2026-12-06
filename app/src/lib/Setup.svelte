@@ -1,14 +1,14 @@
 <script>
   import { app, builder, signIn, cancelSignIn, signOut, chooseInstance, refreshNexus, openFolder, USAGE_URL } from "./state.svelte.js";
   import { openUrl } from "./backend.js";
-  import { effortLabel } from "./format.js";
+  import { effortLabel, maskEmail, shortPath } from "./format.js";
   import Menu from "./Menu.svelte";
 
   const s = $derived(app.setup);
   const n = $derived(app.nexus);
   const via = { MO2: "through Mod Organizer's login", file: "with a key saved by pipmod", env: "with the NEXUS_API_KEY variable" };
   const instanceItems = $derived(
-    app.instances.map(([name, path]) => ({ label: name, hint: path, checked: name === s?.mo2.instance, onselect: () => chooseInstance(name) })),
+    app.instances.map(([name, path]) => ({ label: name, hint: shortPath(path), checked: name === s?.mo2.instance, onselect: () => chooseInstance(name) })),
   );
   const model = $derived(builder.models.find((m) => m.id === builder.model));
 </script>
@@ -30,7 +30,7 @@
       <h2>Game</h2>
       <dl>
         <dt>Fallout: New Vegas</dt>
-        <dd>{s.game.store ?? ""} <span class="path">{s.game.path ?? "Not set in the instance"}</span></dd>
+        <dd>{s.game.store ?? ""} <span class="path">{shortPath(s.game.path) ?? "Not set in the instance"}</span></dd>
         <dt>4GB patch</dt>
         <dd>{#if s.game.patched4gb}<span class="ok">Patched</span> <span class="weak">The original is kept as FalloutNV_backup.exe.</span>{:else if s.game.patched4gb === false}<span class="todo">Not patched</span> <span class="weak">Play starts the game through nvse_loader.exe until it is.</span>{:else}<span class="weak">Couldn't read FalloutNV.exe</span>{/if}</dd>
         <dt>Script extender</dt>
@@ -49,7 +49,7 @@
         <dt>Profile</dt>
         <dd>{s.mo2.profile}{#if s.mo2.profileSaves} <span class="weak">with its own saves, so the saves in My Games stay untouched</span>{:else} <span class="todo">shares the saves in My Games.</span> <span class="weak">Turn on profile-specific saves in Mod Organizer's profile settings to keep testing away from them.</span>{/if}</dd>
         <dt>Folder</dt>
-        <dd><span class="path">{s.mo2.path}</span> <button class="btn small quiet" onclick={() => openFolder("mods")}>Open mods folder</button></dd>
+        <dd><span class="path">{shortPath(s.mo2.path)}</span> <button class="btn small quiet" onclick={() => openFolder("mods")}>Open mods folder</button></dd>
         <dt>Status</dt>
         <dd>{s.mo2.running ? "Running. Close it before installing." : "Closed"}</dd>
       </dl>
@@ -78,7 +78,7 @@
         <dt>ChatGPT account</dt>
         <dd>
           {#if builder.auth === "signedIn"}
-            <span class="ok">Signed in</span> {#if builder.email}<span class="weak">as {builder.email}</span>{/if}
+            <span class="ok">Signed in</span> {#if builder.email}<span class="weak">as {maskEmail(builder.email)}</span>{/if}
             <button class="btn small quiet" onclick={() => openUrl(USAGE_URL)}>Manage usage</button>
             <button class="btn small quiet" onclick={signOut}>Sign out</button>
           {:else if builder.signingIn != null}

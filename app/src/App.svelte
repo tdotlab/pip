@@ -1,6 +1,6 @@
 <script>
   import { onMount } from "svelte";
-  import { app, pack, loadAll, initBuilder, openThread, builder, openRecipe, newPack } from "./lib/state.svelte.js";
+  import { app, pack, loadAll, initBuilder, openThread, builder, openRecipe, newPack, refreshSetup, refreshPlugins } from "./lib/state.svelte.js";
   import { inApp, openUrl } from "./lib/backend.js";
   import TopBar from "./lib/TopBar.svelte";
   import Mods from "./lib/Mods.svelte";
@@ -31,6 +31,14 @@
     openUrl(a.href);
   }
 
+  // Mod Organizer or the game may have changed things while the window was
+  // in the background (MO2 rewrites the load order).
+  function onfocus() {
+    if (pack.installing || app.checking) return;
+    refreshSetup();
+    refreshPlugins();
+  }
+
   const tabs = [
     ["mods", "Mods"],
     ["plugins", "Plugins"],
@@ -52,7 +60,7 @@
   }
 </script>
 
-<svelte:window {onclick} />
+<svelte:window {onclick} {onfocus} />
 
 <div class="shell" class:with-builder={app.builderOpen} style:--builder-w="{width}px">
   <TopBar />
@@ -60,7 +68,9 @@
   <main class="work">
     <div class="tabs" role="tablist">
       {#each tabs as [id, label]}
-        <button role="tab" class="tab" class:on={app.tab === id} aria-selected={app.tab === id} onclick={() => (app.tab = id)}>{label}</button>
+        <button role="tab" class="tab" class:on={app.tab === id} aria-selected={app.tab === id} onclick={() => (app.tab = id)}>
+          {label}{#if id === "plugins" && app.plugins?.problems.length}<span class="count" aria-label="{app.plugins.problems.length} problems">{app.plugins.problems.length}</span>{/if}
+        </button>
       {/each}
     </div>
     {#if app.error}
@@ -122,6 +132,7 @@
     color: var(--weak); font: 500 15px var(--cond);
   }
   .tab:hover { color: var(--strong); }
+  .count { margin-left: 6px; padding: 0 5px; border-radius: 3px; background: var(--error); color: var(--well); font-size: 12px; }
   .tab.on { color: var(--strong); }
   .tab.on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; background: var(--amber); }
   .view { flex: 1; min-height: 0; display: flex; flex-direction: column; }

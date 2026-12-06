@@ -105,6 +105,17 @@ enum Cmd {
         #[arg(long)]
         profile: Option<String>,
     },
+    /// Write the load order again: masters first, official DLC ticked, plugin
+    /// files dated to match. Installs nothing and switches no mods.
+    Sort {
+        #[arg(long, env = "PIP_MO2_INSTANCE")]
+        instance: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+        /// Run while MO2 or the game is open.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -448,6 +459,15 @@ fn run(cli: Cli) -> Result<i32> {
                 s
             })?;
             if !h.plugins.is_clean() {
+                return Ok(2);
+            }
+        }
+        Cmd::Sort { instance, profile, force } => {
+            let inst = Instance::find(instance.as_deref())?;
+            let opts = Options { profile, force, ..Default::default() };
+            let report = apply::fix_order(&inst, &opts)?;
+            out(json, &report, || print_report(&report))?;
+            if report.check.as_ref().is_some_and(|c| !c.is_clean()) {
                 return Ok(2);
             }
         }

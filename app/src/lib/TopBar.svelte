@@ -1,5 +1,5 @@
 <script>
-  import { app, pack, install, toInstall, toApply, play, selectPack, openRecipe, newPack } from "./state.svelte.js";
+  import { app, pack, install, toInstall, toApply, fixLoadOrder, play, selectPack, openRecipe, newPack } from "./state.svelte.js";
   import { bytes, modSize, plural } from "./format.js";
   import Menu from "./Menu.svelte";
 
@@ -64,6 +64,10 @@
     {:else if ticks.length}
       <button class="btn primary" onclick={install} title="Switch mods on or off in Mod Organizer 2 to match the list">
         Apply {plural(ticks.length, "change")}
+      </button>
+    {:else if app.plugins?.fixable}
+      <button class="btn primary" onclick={fixLoadOrder} disabled={app.checking} title="Some plugins load before a master they need. Installs nothing.">
+        {app.checking ? "Fixing…" : "Fix load order"}
       </button>
     {:else}
       <button class="btn primary" disabled title="Everything in the list is installed">Up to date</button>

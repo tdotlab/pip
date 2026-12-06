@@ -22,6 +22,7 @@ pub fn run() {
             pack::choose_instance,
             pack::nexus,
             pack::plugins,
+            pack::fix_load_order,
             pack::set_enabled,
             pack::mark_step,
             pack::install,

@@ -2,11 +2,22 @@
   import { tick } from "svelte";
   import { app, builder, openThread, newThread, send, stop, signIn, cancelSignIn, signOut, welcomeSeen, remember, retryModels, EFFORTS, USAGE_URL } from "./state.svelte.js";
   import { openUrl } from "./backend.js";
-  import { effortLabel } from "./format.js";
+  import { effortLabel, maskEmail } from "./format.js";
   import Menu from "./Menu.svelte";
   import Turn from "./Turn.svelte";
 
   let draft = $state("");
+  let copied = $state(false);
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(builder.signingIn);
+      copied = true;
+      setTimeout(() => (copied = false), 2000);
+    } catch (e) {
+      app.error = `Couldn't copy the link: ${e?.message ?? e}`;
+    }
+  }
   let scroller = $state();
   let input = $state();
   let stick = true;
@@ -23,7 +34,7 @@
   ]);
 
   const accountItems = $derived([
-    { heading: builder.email ?? "ChatGPT" },
+    { heading: maskEmail(builder.email) ?? "ChatGPT" },
     { label: "Manage usage", hint: "Your ChatGPT plan's usage settings", onselect: manageUsage },
     { label: "Use a different account", onselect: () => signIn(true) },
     { separator: true },
@@ -120,7 +131,7 @@
         <p>Sign in again to keep using Builder. Your conversations are still here.</p>
       {:else if builder.auth === "noPlan"}
         <p class="lead">Pip isn't allowed to use your ChatGPT plan.</p>
-        <p>You're signed in{builder.email ? ` as ${builder.email}` : ""}, but plan use wasn't allowed. Sign in again and allow it to use Builder.</p>
+        <p>You're signed in{builder.email ? ` as ${maskEmail(builder.email)}` : ""}, but plan use wasn't allowed. Sign in again and allow it to use Builder.</p>
       {:else}
         <p class="lead">Builder searches Nexus, reads mod pages and the Viva New Vegas guide, and drafts changes to your list.</p>
         <p>You decide what goes in. Nothing is downloaded or installed until you press Install.</p>
@@ -133,7 +144,11 @@
           <button class="btn small quiet" onclick={cancelSignIn}>Cancel</button>
         </div>
         {#if builder.signingIn}
-          <button class="linkish fine" onclick={() => openUrl(builder.signingIn)}>Open the sign-in page again</button>
+          <div class="again">
+            <button class="linkish" onclick={() => openUrl(builder.signingIn)}>Open the sign-in page again</button>
+            <button class="linkish" onclick={copyLink}>{copied ? "Copied" : "Copy the link"}</button>
+          </div>
+          <p class="weak fine">The link only works in a browser on this computer.</p>
         {/if}
       {:else}
         <button class="btn primary big" onclick={() => signIn(false)}>Continue with ChatGPT</button>
@@ -251,7 +266,7 @@
   .plan { flex: none; display: flex; align-items: baseline; gap: 8px; margin: -4px 12px 9px; font-size: 12px; color: var(--weak); }
   .linkish { border: 0; background: none; padding: 0; color: var(--text); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 2px; cursor: pointer; font: inherit; }
   .linkish:hover { color: var(--strong); text-decoration-color: currentColor; }
-  .signin .linkish { margin-top: 10px; }
+  .again { display: flex; gap: 16px; margin-top: 14px; font-size: 12.5px; }
 
   .scrim { position: absolute; inset: 0; display: grid; place-items: center; padding: 18px; background: rgba(0, 0, 0, .45); }
   .notice { max-width: 340px; padding: 18px 18px 14px; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }

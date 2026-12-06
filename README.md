@@ -44,8 +44,9 @@ pipmod mod 66537                     # check a mod and its files before using it
 pipmod recipe check my-list.toml     # validate a recipe offline
 pipmod plan my-list.toml             # resolve against Nexus, write my-list.lock.json
 pipmod apply my-list.toml --dry-run  # what would happen
-pipmod apply my-list.toml            # do it (close MO2 first)
+pipmod apply my-list.toml            # do it (close MO2 and the game first)
 pipmod check                         # masters, plugin order, xNVSE
+pipmod sort                          # repair the load order; installs nothing
 pipmod fomod some-archive.7z         # show an archive's installer options
 pipmod install some-archive.7z --name "Some Mod" --choice "Version=Full"
 ```
@@ -62,6 +63,9 @@ Vegas guide as a recipe, a starting point for real lists.
 Mods go into MO2's `mods/` folder with a `meta.ini`; archives stay in
 `downloads/` with `.meta` files, as if MO2 had downloaded them. Pip's mods sit in
 a block at the top of `modlist.txt`; mods you installed yourself are left alone.
+The one exception: every plugin file in the load order, yours and the game's
+included, gets the modification date that matches its position, as MO2 does when
+it launches the game. The old dates are saved in the backup.
 Game-root files (xNVSE) are copied into the game folder and tracked. State,
 staging and backups live in `<instance>/pip/`.
 

@@ -14,6 +14,8 @@ export const app = $state({
   nexus: null, // { connected, via, name, premium, error }
   packs: [],
   error: null, // the last thing that failed, shown until dismissed
+  plugins: null, // the load order and its check (see backend.plugins)
+  checking: false, // a load-order check or fix is running
 });
 
 export const pack = $state({
@@ -80,6 +82,43 @@ export async function loadAll() {
     app.packs = packs;
   });
   refreshNexus();
+  refreshPlugins();
+}
+
+function applyPlugins(v) {
+  // MO2 numbers only the active plugins, in load order.
+  let n = 0;
+  v.plugins.forEach((p) => (p.index = p.active ? n++ : null));
+  app.plugins = { ...v, checkedAt: Date.now() };
+}
+
+let pluginRun = 0;
+
+/** Read and check the load order. The error, if any, is the caller's to show. */
+export async function refreshPlugins() {
+  const run = ++pluginRun;
+  app.checking = true;
+  try {
+    const v = await backend.plugins();
+    if (run === pluginRun) applyPlugins(v);
+    return null;
+  } catch (e) {
+    if (run === pluginRun) app.plugins = null;
+    return String(e?.message ?? e);
+  } finally {
+    if (run === pluginRun) app.checking = false;
+  }
+}
+
+/** Put masters back where they belong; installs nothing. */
+export async function fixLoadOrder() {
+  if (app.checking || pack.installing) return;
+  app.checking = true;
+  const run = ++pluginRun;
+  const v = await guard(backend.fixLoadOrder);
+  if (run !== pluginRun) return;
+  app.checking = false;
+  if (v) applyPlugins(v);
 }
 
 function applySetup(s) {
@@ -101,6 +140,7 @@ export async function chooseInstance(name) {
   const s = await guard(() => backend.chooseInstance(name));
   if (!s) return;
   applySetup(s);
+  refreshPlugins();
   await reloadPack();
 }
 
@@ -192,6 +232,7 @@ export async function install() {
     applyPack(r.pack);
   }
   refreshSetup();
+  refreshPlugins();
 }
 
 export async function play() {

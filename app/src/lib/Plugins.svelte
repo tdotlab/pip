@@ -1,26 +1,15 @@
 <script>
   import { onMount } from "svelte";
-  import * as backend from "./backend.js";
+  import { app, pack, refreshPlugins, fixLoadOrder } from "./state.svelte.js";
   import { ago } from "./format.js";
 
-  let data = $state(null);
   let error = $state(null);
-  let checking = $state(false);
   let sel = $state(null);
+  const data = $derived(app.plugins);
+  const checking = $derived(app.checking);
 
   async function check() {
-    checking = true;
-    try {
-      const v = await backend.plugins();
-      // MO2 numbers only the active plugins, in load order.
-      let n = 0;
-      v.plugins.forEach((p) => (p.index = p.active ? n++ : null));
-      data = { ...v, checkedAt: Date.now() };
-      error = null;
-    } catch (e) {
-      error = String(e?.message ?? e);
-    }
-    checking = false;
+    error = await refreshPlugins();
   }
 
   onMount(check);
@@ -49,7 +38,12 @@
       {/if}
       {#each data.warnings as w}<span class="weak warn">{w}</span>{/each}
     </div>
-    <button class="btn small" onclick={check} disabled={checking}>{checking ? "Checking…" : "Check again"}</button>
+    <div class="acts">
+      {#if data.fixable}
+        <button class="btn small primary" onclick={fixLoadOrder} disabled={checking || !!pack.installing} title="Put masters where they belong. Installs nothing.">Fix load order</button>
+      {/if}
+      <button class="btn small" onclick={check} disabled={checking}>{checking ? "Checking…" : "Check again"}</button>
+    </div>
   </div>
 
   <div class="table" role="grid" aria-label="Load order">
@@ -87,7 +81,8 @@
   .banner.bad .mark { background: var(--error); }
   .msg { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
   .msg strong { color: var(--strong); font-weight: 500; }
-  .banner .btn { margin-left: auto; }
+  .banner > .btn, .acts { margin-left: auto; }
+  .acts { display: flex; gap: 6px; flex: none; }
 
   .table { flex: 1; overflow: auto; border-top: 1px solid var(--line); }
   .head, .row { display: grid; grid-template-columns: 58px 30px minmax(220px, 1.4fr) minmax(160px, 1fr) 80px; align-items: center; padding-right: 12px; }

@@ -27,6 +27,9 @@ confident sentence nobody checked.
 - `pipmod apply <recipe>` installs exactly what the lock says. It refuses a
   stale lock: after any edit to the recipe, plan again.
 - `pipmod check` checks plugin masters, load order and xNVSE.
+- `pipmod sort` repairs the load order: masters first, official DLC ticked,
+  plugin file dates matched to the order (old dates go in the backup). It
+  installs nothing and switches no mods.
 - `pipmod fomod <archive>` shows a FOMOD installer's real steps, groups and
   options. `pipmod install <archive> --name ...` installs one local archive.
 - Add `--json` to any command for machine-readable output. Exit code 1 is an
@@ -115,7 +118,7 @@ Recipe fields you will use:
 10. **Review with the person before applying.** Show the list: name, why,
     size, and anything manual. Change it until they are happy. Do not apply
     without a clear yes.
-11. **Apply.** MO2 must be closed; pipmod refuses otherwise. Run
+11. **Apply.** MO2 and the game must be closed; pipmod refuses otherwise. Run
     `pipmod apply <recipe> --dry-run` first, then for real. Pass on every manual
     step and every FOMOD default it reports. A second apply should report
     everything already up to date. If it does not, find out why.
@@ -156,8 +159,8 @@ Recipe fields you will use:
 ## Fixing a broken setup
 
 Run `pipmod check` first. For a missing master, find the mod that provides it
-(`pipmod search`) and add it. For an order problem, re-run `pipmod apply`, which
-re-sorts plugins by their masters.
+(`pipmod search`) and add it. For an order problem, run `pipmod sort` with MO2
+and the game closed.
 
 A popup at launch naming a missing `.ini` means a settings file was left out:
 find which page ships it and add it to that mod's `files`.

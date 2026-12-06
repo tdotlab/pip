@@ -34,3 +34,19 @@ export const effortLabel = { low: "Low", medium: "Medium", high: "High" };
 export function plural(n, one, many = `${one}s`) {
   return `${n} ${n === 1 ? one : many}`;
 }
+
+/** "ri…@example.com": enough to tell accounts apart on a shared screen. */
+export function maskEmail(email) {
+  if (!email) return email;
+  const at = email.indexOf("@");
+  return at < 1 ? email : `${email.slice(0, Math.min(2, at))}…${email.slice(at)}`;
+}
+
+/** A folder with the Windows user's own part written as %LOCALAPPDATA% and friends. */
+export function shortPath(p) {
+  if (!p) return p;
+  return p
+    .replace(/^[a-z]:\\Users\\[^\\]+\\AppData\\Local(?=\\|$)/i, "%LOCALAPPDATA%")
+    .replace(/^[a-z]:\\Users\\[^\\]+\\AppData\\Roaming(?=\\|$)/i, "%APPDATA%")
+    .replace(/^[a-z]:\\Users\\[^\\]+(?=\\|$)/i, "%USERPROFILE%");
+}

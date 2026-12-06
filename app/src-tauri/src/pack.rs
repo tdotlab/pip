@@ -257,6 +257,18 @@ pub async fn plugins() -> Result<PluginsView, String> {
     .await
 }
 
+/// Write the load order again. Installs nothing and switches no mods.
+#[tauri::command]
+pub async fn fix_load_order() -> Result<PluginsView, String> {
+    blocking(|| {
+        let s = Settings::load();
+        let inst = s.instance()?;
+        apply::fix_order(&inst, &Options { profile: s.profile.clone(), ..Default::default() })?;
+        view::plugins(&inst, s.profile.as_deref())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn set_enabled(name: String, enabled: bool) -> Result<PackView, String> {
     blocking(move || {
@@ -351,8 +363,9 @@ pub async fn install(app: AppHandle) -> Result<InstallResult, String> {
         let s = Settings::load();
         let path = s.current()?;
         let inst = s.instance()?;
-        if mo2::mo2_running() {
-            bail!("Mod Organizer 2 is open. Close it first: it rewrites the profile when it exits.");
+        // `apply` refuses too; asking first saves planning against Nexus.
+        if let Some(why) = mo2::busy() {
+            bail!("{why}.");
         }
         let nexus = Nexus::from_config()?;
         let lp = lock::lock_path(&path);

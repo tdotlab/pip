@@ -32,7 +32,7 @@ const AGENT_NAME: &str = "Pip";
 const DYNAMIC_CLIENT: &str = "dynamic_agent_client";
 const CALLBACK_PATH: &str = "/auth/callback";
 /// How long a sign-in waits for the browser.
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Refresh this long before the access token runs out.
 const REFRESH_MARGIN: u64 = 120;
 
@@ -527,7 +527,7 @@ fn read_target(s: &TcpStream) -> Option<String> {
 }
 
 /// Wait for the browser to come back, exchange the code and save the account.
-/// Runs until it finishes, `cancel` is set, or ten minutes pass.
+/// Runs until it finishes, `cancel` is set, or `LOGIN_TIMEOUT` passes.
 pub fn finish(
     attempt: Attempt,
     ep: &Endpoints,
