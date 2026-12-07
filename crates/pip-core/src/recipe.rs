@@ -131,6 +131,58 @@ impl ModEntry {
     }
 }
 
+/// Check a download or recipe URL: must be HTTPS with a non-empty host,
+/// no embedded credentials, and no localhost/loopback/private/link-local IP.
+pub fn validate_url(url: &str) -> Result<()> {
+    let rest = url.strip_prefix("https://").ok_or_else(|| anyhow::anyhow!("URL must use https://: {url}"))?;
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("URL contains whitespace or control characters: {url}");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        bail!("URL has an invalid host: {url}");
+    }
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+        bail!("URL host \"{host}\" is not allowed");
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>()
+        && is_disallowed_ip(ip)
+    {
+        bail!("URL IP \"{ip}\" is not allowed");
+    }
+    Ok(())
+}
+
+pub fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1])) // CGNAT
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(std::net::IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00) // unique local fc00::/7
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80) // link-local fe80::/10
+        }
+    }
+}
+
 impl Recipe {
     pub fn load(path: &Path) -> Result<Recipe> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -156,12 +208,8 @@ impl Recipe {
             let at = format!("mod #{} ({})", i + 1, m.name);
             if m.name.trim().is_empty() {
                 problems.push(format!("mod #{} has no name", i + 1));
-            }
-            if let Some(bad) = m.name.chars().find(|c| "<>:\"/\\|?*".contains(*c) || c.is_control()) {
-                problems.push(format!("{at}: name contains '{bad}', which cannot be a folder name"));
-            }
-            if m.name.ends_with('.') || m.name.ends_with(' ') {
-                problems.push(format!("{at}: name cannot end with a dot or space on Windows"));
+            } else if let Err(e) = crate::paths::check_single_name(&m.name, "mod folder name") {
+                problems.push(format!("{at}: {e}"));
             }
             if !seen.insert(m.name.to_lowercase()) {
                 problems.push(format!("{at}: duplicate name"));
@@ -178,6 +226,21 @@ impl Recipe {
                         problems.push(format!("{at}: needs exactly one of `nexus`, `url`, `archive` (has {sources})"));
                     }
                 }
+            }
+            if let Some(u) = &m.url
+                && let Err(e) = validate_url(u)
+            {
+                problems.push(format!("{at}: {e}"));
+            }
+            if let Some(a) = &m.archive {
+                if let Err(e) = crate::paths::check_relative(a) {
+                    problems.push(format!("{at}: {e}"));
+                } else if crate::paths::components(a).is_empty() {
+                    problems.push(format!("{at}: archive path is empty"));
+                }
+            }
+            if m.files.iter().any(|f| matches!(f, FileSel::Name(n) if n.trim().is_empty())) {
+                problems.push(format!("{at}: `files` cannot contain an empty file selector"));
             }
             if m.nexus.is_none() && !m.files.is_empty() {
                 problems.push(format!("{at}: `files` only applies to Nexus mods"));
@@ -211,20 +274,40 @@ pub fn set_enabled(path: &Path, name: &str, enabled: bool) -> Result<()> {
 
 fn set_enabled_text(text: &str, name: &str, enabled: bool) -> Result<String> {
     let mut doc: toml_edit::DocumentMut = text.parse().context("parsing the recipe")?;
-    let mods = doc
-        .get_mut("mod")
-        .and_then(|m| m.as_array_of_tables_mut())
-        .ok_or_else(|| anyhow::anyhow!("the recipe has no [[mod]] entries"))?;
-    let entry = mods
-        .iter_mut()
-        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
-        .ok_or_else(|| anyhow::anyhow!("no mod named \"{name}\" in the recipe"))?;
-    if enabled {
-        entry.remove("enabled");
+    let item = doc.get_mut("mod").ok_or_else(|| anyhow::anyhow!("the recipe has no [[mod]] entries"))?;
+    if let Some(mods) = item.as_array_of_tables_mut() {
+        let entry = mods
+            .iter_mut()
+            .find(|t| t.get("name").and_then(|v| v.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+            .ok_or_else(|| anyhow::anyhow!("no mod named \"{name}\" in the recipe"))?;
+        if enabled {
+            entry.remove("enabled");
+        } else {
+            entry["enabled"] = toml_edit::value(false);
+        }
+    } else if let Some(arr) = item.as_value_mut().and_then(|v| v.as_array_mut()) {
+        let entry = arr
+            .iter_mut()
+            .filter_map(|v| v.as_inline_table_mut())
+            .find(|t| t.get("name").and_then(|v| v.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+            .ok_or_else(|| anyhow::anyhow!("no mod named \"{name}\" in the recipe"))?;
+        if enabled {
+            entry.remove("enabled");
+        } else {
+            entry.insert("enabled", false.into());
+        }
     } else {
-        entry["enabled"] = toml_edit::value(false);
+        bail!("the recipe has no [[mod]] entries");
     }
     Ok(doc.to_string())
+}
+
+fn target_label(t: Target) -> &'static str {
+    match t {
+        Target::Data => "data",
+        Target::GameRoot => "game-root",
+        Target::Manual => "manual",
+    }
 }
 
 /// What an edit did to a recipe's mod list, by mod name.
@@ -261,20 +344,41 @@ pub fn diff(before: &Recipe, after: &Recipe) -> RecipeDiff {
         |v: &[String], n: &str| v.iter().position(|x| x == n).and_then(|i| i.checked_sub(1)).map(|i| v[i].clone());
     for m in &after.mods {
         let Some(old) = before.mods.iter().find(|x| x.name == m.name) else { continue };
-        let what: Vec<&str> = [
-            ("source", old.source_label() != m.source_label()),
-            ("files", old.files != m.files),
-            ("installer choices", old.fomod != m.fomod || old.subdir != m.subdir),
-            ("target", old.target != m.target),
-            ("category", old.category != m.category),
-            ("why", old.why != m.why),
-            ("steps", old.steps != m.steps),
-            (if m.enabled { "switched on" } else { "switched off" }, old.enabled != m.enabled),
-            ("moved", prev(&b_shared, &m.name) != prev(&a_shared, &m.name)),
-        ]
-        .into_iter()
-        .filter_map(|(label, changed)| changed.then_some(label))
-        .collect();
+        let mut what: Vec<String> = Vec::new();
+        if old.source_label() != m.source_label() {
+            what.push(format!("source: {} -> {}", old.source_label(), m.source_label()));
+        }
+        if old.files != m.files {
+            what.push("files".into());
+        }
+        if old.fomod != m.fomod {
+            what.push("installer choices".into());
+        }
+        if old.subdir != m.subdir {
+            what.push(format!(
+                "subdir: {} -> {}",
+                old.subdir.as_deref().unwrap_or("(auto)"),
+                m.subdir.as_deref().unwrap_or("(auto)")
+            ));
+        }
+        if old.target != m.target {
+            what.push(format!("target: {} -> {}", target_label(old.target), target_label(m.target)));
+        }
+        if old.category != m.category {
+            what.push("category".into());
+        }
+        if old.why != m.why {
+            what.push("why".into());
+        }
+        if old.steps != m.steps {
+            what.push("steps".into());
+        }
+        if old.enabled != m.enabled {
+            what.push(if m.enabled { "switched on" } else { "switched off" }.into());
+        }
+        if prev(&b_shared, &m.name) != prev(&a_shared, &m.name) {
+            what.push("moved".into());
+        }
         if !what.is_empty() {
             d.changes.push((m.name.clone(), what.join(", ")));
         }
@@ -370,8 +474,58 @@ mod tests {
             "#,
         );
         let err = r.validate().unwrap_err().to_string();
-        assert!(err.contains("cannot be a folder name"), "{err}");
+        assert!(err.contains("cannot be used as a mod folder name"), "{err}");
         assert!(err.contains("exactly one of"), "{err}");
+    }
+
+    #[test]
+    fn validates_urls_archives_reserved_names_and_files() {
+        let r = parse(
+            r#"
+            [pack]
+            name = "t"
+            [[mod]]
+            name = "CON"
+            url = "http://127.0.0.1/mod.zip"
+            [[mod]]
+            name = "Traversal"
+            archive = "../secret.zip"
+            [[mod]]
+            name = "EmptySel"
+            nexus = 1
+            files = [""]
+            "#,
+        );
+        let err = r.validate().unwrap_err().to_string();
+        assert!(err.contains("CON"), "{err}");
+        assert!(err.contains("https://"), "{err}");
+        assert!(err.contains("unsafe path"), "{err}");
+        assert!(err.contains("empty file selector"), "{err}");
+        assert!(validate_url("https://github.com/a/b/releases/download/v1/mod.7z").is_ok());
+        assert!(validate_url("https://localhost/mod.zip").is_err());
+        assert!(validate_url("https://192.168.1.5/mod.zip").is_err());
+        assert!(validate_url("https://[::1]/mod.zip").is_err());
+    }
+
+    #[test]
+    fn diff_details_source_and_target_changes() {
+        let before = parse("[pack]\nname='t'\n[[mod]]\nname='A'\nnexus=1\n");
+        let after = parse("[pack]\nname='t'\n[[mod]]\nname='A'\nurl='https://example.com/x.7z'\ntarget='game-root'\n");
+        let d = diff(&before, &after);
+        assert_eq!(d.changes.len(), 1);
+        assert!(d.changes[0].1.contains("source: nexus:1 -> url:https://example.com/x.7z"));
+        assert!(d.changes[0].1.contains("target: data -> game-root"));
+    }
+
+    #[test]
+    fn set_enabled_works_case_insensitively_and_on_inline_tables() {
+        let text = "mod = [{ name = \"Alpha\", nexus = 1 }]\n\n[pack]\nname = \"t\"\n";
+        let off = set_enabled_text(text, "alpha", false).unwrap();
+        let r: Recipe = toml::from_str(&off).unwrap();
+        assert!(!r.mods[0].enabled);
+        let on = set_enabled_text(&off, "ALPHA", true).unwrap();
+        let r2: Recipe = toml::from_str(&on).unwrap();
+        assert!(r2.mods[0].enabled);
     }
 
     #[test]

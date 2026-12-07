@@ -84,13 +84,29 @@ impl Threads {
 
     /// The conversations about one recipe, newest first.
     pub fn list(&self, recipe: &Path) -> Vec<Summary> {
+        #[derive(Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct Header {
+            id: String,
+            recipe: PathBuf,
+            preview: String,
+            updated_at: u64,
+        }
+        impl Default for Header {
+            fn default() -> Self {
+                Self { id: String::new(), recipe: PathBuf::new(), preview: String::new(), updated_at: 0 }
+            }
+        }
         let mut out: Vec<Summary> = std::fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| serde_json::from_str::<Thread>(&std::fs::read_to_string(e.path()).ok()?).ok())
-            .filter(|t| same_file(&t.recipe, recipe))
+            .filter_map(|e| {
+                let file = std::fs::File::open(e.path()).ok()?;
+                serde_json::from_reader::<_, Header>(std::io::BufReader::new(file)).ok()
+            })
+            .filter(|t| !t.id.is_empty() && same_file(&t.recipe, recipe))
             .map(|t| Summary { id: t.id, preview: t.preview, updated_at: t.updated_at })
             .collect();
         out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
@@ -154,6 +170,9 @@ impl Ui<'_> {
                 self.send("item/reasoning/summaryPartAdded", json!({"itemId": item, "summaryIndex": index}));
             }
             Ev::SummaryDelta { item, index, delta } => {
+                if *index > 64 {
+                    return;
+                }
                 self.send(
                     "item/reasoning/summaryTextDelta",
                     json!({"itemId": item, "summaryIndex": index, "delta": delta}),
@@ -314,10 +333,14 @@ pub fn run_turn(
         }
     }
     if !finished {
-        let message = format!("Builder stopped after {MAX_STEPS} steps without finishing. Ask it to continue.");
-        ui.send("error", json!({"error": {"message": message}, "willRetry": false}));
-        result.status = "failed";
-        result.error = Some(message);
+        if stopped() {
+            result.status = "interrupted";
+        } else {
+            let message = format!("Builder stopped after {MAX_STEPS} steps without finishing. Ask it to continue.");
+            ui.send("error", json!({"error": {"message": message}, "willRetry": false}));
+            result.status = "failed";
+            result.error = Some(message);
+        }
     }
 
     let error = result.error.as_ref().map(|m| json!({"message": m, "manageUsage": manage_usage}));

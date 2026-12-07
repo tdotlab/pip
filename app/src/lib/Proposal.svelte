@@ -46,8 +46,14 @@
         <li>
           <span class="sign add">+</span>
           <button class="link" onclick={() => show(x.mod.name)}>{x.mod.name}</button>
-          <span class="weak">{x.mod.category}</span>
-          <span class="sz">{bytes(modSize(x.mod))}</span>
+          <span class="meta">
+            {#if x.mod.category}<span class="weak cat">{x.mod.category}</span>{/if}
+            {#if x.mod.target === "game-root"}<span class="warnpill">Game folder</span>{/if}
+            {#if x.mod.url}<span class="warnpill mono" title={x.mod.url}>URL: {x.mod.url.replace(/^https?:\/\//, "").split("/")[0]}</span>{/if}
+            {#if x.mod.archive}<span class="weak mono">Archive: {x.mod.archive}</span>{/if}
+            {#if x.mod.subdir}<span class="weak mono">Subdir: {x.mod.subdir}</span>{/if}
+          </span>
+          <span class="sz mono">{bytes(modSize(x.mod))}</span>
         </li>
       {/each}
       {#each p.removes as name}
@@ -79,20 +85,36 @@
 </div>
 
 <style>
-  .card { margin: 4px 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
-  .card.pending { border-color: var(--amber-dim); box-shadow: inset 3px 0 0 var(--amber); }
-  .head { display: flex; flex-direction: column; padding: 9px 12px 6px; font-size: 13px; }
+  .card {
+    margin: 4px 0 10px; border: 1px solid var(--line); border-radius: 7px;
+    background: var(--bg); overflow: hidden;
+  }
+  .card.pending { border-color: var(--accent-dim); box-shadow: inset 3px 0 0 var(--accent); }
+  .head { display: flex; flex-direction: column; gap: 2px; padding: 9px 12px 8px; font-size: 13px; }
+  .card.pending .head { background: var(--accent-soft); border-bottom: 1px solid var(--line-soft); }
   .title { font: 600 15px var(--cond); color: var(--strong); }
-  ul { list-style: none; margin: 0; padding: 2px 12px 8px; }
-  li { display: grid; grid-template-columns: 14px auto 1fr auto; gap: 8px; align-items: baseline; padding: 3px 0; font-size: 13.5px; }
-  .sign { color: var(--weak); font-weight: 600; }
-  .sign.add { color: var(--amber); }
-  .link { border: 0; background: none; padding: 0; color: var(--strong); cursor: pointer; text-align: left; }
-  .link:hover { color: var(--amber); text-decoration: underline; }
+  ul { list-style: none; margin: 0; padding: 6px 12px 8px; }
+  li { display: grid; grid-template-columns: 16px auto 1fr auto; gap: 8px; align-items: baseline; padding: 3px 0; font-size: 13.5px; }
+  .sign {
+    display: inline-grid; place-items: center; width: 15px; height: 15px; border-radius: 3px;
+    background: var(--raised); color: var(--weak); font-weight: 600; font-size: 12px; line-height: 1;
+  }
+  .sign.add { background: var(--accent-soft); color: var(--accent); }
+  .link { border: 0; background: none; padding: 0; color: var(--strong); font-weight: 500; cursor: pointer; text-align: left; }
+  .link:hover { color: var(--accent); text-decoration: underline; }
+  .meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; font-size: 12px; }
+  .cat { font-size: 12.5px; }
+  .warnpill {
+    padding: 0 5px; border-radius: 3px; font-size: 11px; line-height: 16px;
+    background: var(--error-soft); border: 1px solid var(--error-border); color: var(--strong);
+  }
   .gone { text-decoration: line-through; color: var(--weak); }
-  .sz { color: var(--text); font-size: 13px; }
-  .foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px 10px; border-top: 1px solid var(--line-soft); font-size: 13px; }
+  .sz { color: var(--text); font-size: 12px; }
+  .foot {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 9px 12px 10px; border-top: 1px solid var(--line-soft); background: rgba(0, 0, 0, 0.12); font-size: 13px;
+  }
   .hint { font-size: 12.5px; }
-  .ok { color: var(--ok); }
-  .bad { color: var(--amber); }
+  .ok { color: var(--ok); font-weight: 500; }
+  .bad { color: var(--accent); }
 </style>

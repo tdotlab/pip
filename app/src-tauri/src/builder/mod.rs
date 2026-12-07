@@ -169,9 +169,15 @@ pub async fn builder_login(app: AppHandle, state: State<'_, Builder>, fresh: Opt
     if let Some(old) = b.login.lock().unwrap().take() {
         old.store(true, Ordering::Relaxed);
     }
-    let saved = b.store.load();
-    let reuse = if fresh.unwrap_or(false) { None } else { saved.active().or(saved.accounts.last()) };
-    let attempt = auth::begin(&b.ep, &saved, reuse, LOGIN_PORT).map_err(|e| format!("{e:#}"))?;
+    let attempt = blocking({
+        let b = b.clone();
+        move || {
+            let saved = b.store.ensure_host_id(&b.lock)?;
+            let reuse = if fresh.unwrap_or(false) { None } else { saved.active().or(saved.accounts.last()) };
+            auth::begin(&b.ep, &saved, reuse, LOGIN_PORT)
+        }
+    })
+    .await?;
     let url = attempt.url.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     *b.login.lock().unwrap() = Some(cancel.clone());
@@ -232,12 +238,16 @@ pub async fn builder_logout(app: AppHandle, state: State<'_, Builder>) -> Result
 
 /// The person dismissed the "You're using your ChatGPT plan" notice.
 #[tauri::command]
-pub fn builder_welcomed(state: State<'_, Builder>) -> Result<(), String> {
-    let b = &state.0;
-    let _guard = b.lock.lock().unwrap();
-    let mut saved = b.store.load();
-    saved.welcomed = true;
-    b.store.save(&saved).map_err(|e| format!("{e:#}"))
+pub async fn builder_welcomed(state: State<'_, Builder>) -> Result<(), String> {
+    let b = state.0.clone();
+    blocking(move || {
+        let _guard = b.lock.lock().unwrap();
+        let _file_lock = b.store.lock_file()?;
+        let mut saved = b.store.load_strict()?;
+        saved.welcomed = true;
+        b.store.save(&saved)
+    })
+    .await
 }
 
 /// A token for the model route, as a `Failure` when there is none.
@@ -335,10 +345,19 @@ pub async fn builder_send(
         if read_snapshot(&prep.snapshot_file)?.is_some() {
             anyhow::bail!("Accept or discard Builder's changes first");
         }
+        if prep.turn.lock().unwrap().is_some() {
+            anyhow::bail!("Builder is still working on the last message");
+        }
         let s = Settings::load();
         let recipe = s.current.clone().ok_or_else(|| anyhow!("open a pack first"))?;
         let thread = match &thread_id {
-            Some(id) => prep.threads.load(id)?,
+            Some(id) => {
+                let t = prep.threads.load(id)?;
+                if !(t.recipe == recipe || t.recipe.to_string_lossy().eq_ignore_ascii_case(&recipe.to_string_lossy())) {
+                    anyhow::bail!("that conversation belongs to a different pack");
+                }
+                t
+            }
             None => Thread {
                 id: auth::random_id("thr"),
                 recipe: recipe.clone(),
@@ -360,6 +379,8 @@ pub async fn builder_send(
     {
         let mut slot = b.turn.lock().unwrap();
         if slot.is_some() {
+            let _ = std::fs::remove_file(&b.snapshot_file);
+            b.snapshot.lock().unwrap().take();
             return Err("Builder is still working on the last message".into());
         }
         *slot = Some(Running { thread: thread.id.clone(), turn: turn_id.clone(), cancel: cancel.clone() });
@@ -434,7 +455,7 @@ enum Msg {
 /// Waits after temporary failures, before anything was shown.
 const BACKOFF: [u64; 2] = [2, 6];
 /// Request parts the route may turn down, one at a time.
-const MAX_DEGRADE: usize = 4;
+const MAX_DEGRADE: usize = 5;
 
 impl Live {
     /// Sleep, waking early when the turn is stopped. False if it was.
@@ -451,9 +472,9 @@ impl Live {
 
 impl agent::Model for Live {
     fn call(&mut self, input: &[Value], on: &mut dyn FnMut(Ev) -> bool) -> Result<Vec<Value>, Failure> {
-        let (mut retries, mut degraded, mut force) = (0, 0, false);
+        let (mut retries, mut degraded, mut force, mut reauthed) = (0, 0, false, false);
         loop {
-            let token = token(&self.b, force)?;
+            let token = token(&self.b, std::mem::take(&mut force))?;
             let features = self.b.features.lock().unwrap().clone();
             let body = responses::body(
                 &responses::Request {
@@ -514,7 +535,10 @@ impl agent::Model for Live {
                         }
                         retries += 1;
                     }
-                    Kind::Reauth if !force => force = true,
+                    Kind::Reauth if !reauthed => {
+                        force = true;
+                        reauthed = true;
+                    }
                     _ => return Err(Failure::Api(e)),
                 },
                 Err(Failure::Net(_)) if retries < BACKOFF.len() => {
@@ -633,15 +657,28 @@ fn begin_proposal(b: &Inner, path: &Path, thread: &str) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let snapshot = Snapshot { id: auth::random_id("prop"), path: path.to_path_buf(), text, thread: thread.to_string() };
     std::fs::create_dir_all(b.snapshot_file.parent().unwrap())?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&b.snapshot_file)
-        .context("creating Builder's proposal snapshot")?;
-    use std::io::Write;
-    file.write_all(&serde_json::to_vec(&snapshot)?)?;
-    file.sync_all()?;
-    drop(file);
+    let mut n = 0u64;
+    let tmp = loop {
+        let candidate = b.snapshot_file.with_extension(format!("tmp-{n}"));
+        if !candidate.exists() {
+            break candidate;
+        }
+        n += 1;
+    };
+    let bytes = serde_json::to_vec(&snapshot)?;
+    let write_res: anyhow::Result<()> = (|| {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &b.snapshot_file).context("creating Builder's proposal snapshot")?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     sync_parent_dir(&b.snapshot_file);
     *snap = Some(snapshot);
     Ok(())
@@ -831,7 +868,7 @@ fn resolve_proposal<T>(
     accept: bool,
     revision: &str,
     view: impl FnOnce(&Path) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
+) -> anyhow::Result<Option<T>> {
     let _gate = lock_boundary(b)?;
     let snap = read_snapshot(&b.snapshot_file)?.ok_or_else(|| anyhow!("no Builder proposal is pending"))?;
     if revision_of(&snap) != revision {
@@ -841,13 +878,15 @@ fn resolve_proposal<T>(
     }
     if accept {
         Recipe::load(&snap.path)?.validate()?;
-    } else {
-        write_synced(&snap.path, &snap.text)?;
+        let result = view(&snap.path)?;
+        std::fs::remove_file(&b.snapshot_file)?;
+        b.snapshot.lock().unwrap().take();
+        return Ok(Some(result));
     }
-    let result = view(&snap.path)?;
+    write_synced(&snap.path, &snap.text)?;
     std::fs::remove_file(&b.snapshot_file)?;
     b.snapshot.lock().unwrap().take();
-    Ok(result)
+    Ok(view(&snap.path).ok())
 }
 
 fn set_aside(b: &Inner, revision: &str) -> anyhow::Result<()> {
@@ -875,12 +914,16 @@ fn set_aside(b: &Inner, revision: &str) -> anyhow::Result<()> {
 #[tauri::command]
 pub async fn proposal_accept(state: State<'_, Builder>, revision: String) -> Result<PackView, String> {
     let b = state.0.clone();
-    blocking(move || resolve_proposal(&b, true, &revision, |path| pack_view(&Settings::load(), path))).await
+    blocking(move || {
+        resolve_proposal(&b, true, &revision, |path| pack_view(&Settings::load(), path))?
+            .ok_or_else(|| anyhow!("could not reload the pack"))
+    })
+    .await
 }
 
 /// Put the recipe back as it was before Builder's turn.
 #[tauri::command]
-pub async fn proposal_discard(state: State<'_, Builder>, revision: String) -> Result<PackView, String> {
+pub async fn proposal_discard(state: State<'_, Builder>, revision: String) -> Result<Option<PackView>, String> {
     let b = state.0.clone();
     blocking(move || resolve_proposal(&b, false, &revision, |path| pack_view(&Settings::load(), path))).await
 }
@@ -1192,6 +1235,22 @@ mod tests {
         assert!(a.idle().is_err(), "install must not start while Play holds the gate");
         drop(play);
         assert!(a.idle().is_ok());
+    }
+
+    #[test]
+    fn discarding_unparseable_preturn_recipe_clears_proposal() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(&path, "not valid toml = =").unwrap();
+        let b = test_builder(t.path());
+        begin_proposal(&b, &path, "thread").unwrap();
+        std::fs::write(&path, "[pack]\nname = 'Edited'\n").unwrap();
+        let rev = proposal_revision(&b).unwrap();
+        let view =
+            resolve_proposal(&b, false, &rev, |_| -> anyhow::Result<()> { anyhow::bail!("parse fail") }).unwrap();
+        assert!(view.is_none());
+        assert!(!b.snapshot_file.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not valid toml = =");
     }
 
     #[test]

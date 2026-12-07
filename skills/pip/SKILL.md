@@ -32,22 +32,25 @@ confident sentence nobody checked.
   installs nothing and switches no mods.
 - `pipmod fomod <archive>` shows a FOMOD installer's real steps, groups and
   options. `pipmod install <archive> --name ...` installs one local archive.
+- `pipmod apply` and `pipmod install` accept `--ignore-running` (bypass running
+  game/MO2 check) and `--replace-foreign` (replace unmanaged folders into
+  `.pip-mod-backups`); `--force` implies both.
 - Add `--json` to any command for machine-readable output. Exit code 1 is an
-  error. Exit code 2 means the command worked but the plugin check found
-  problems.
+  error. Exit code 2 means the command worked (`apply`, `sort`, `check`,
+  `install`) but the plugin check found problems.
 
 Recipe fields you will use:
 
 | Field | Use |
 |---|---|
 | `nexus` | Mod ID. Always looked up, never remembered. |
-| `url` | A direct download link for a file not on Nexus (a GitHub release asset). Use instead of `nexus`. |
+| `url` | A direct `https://` download link for a file not on Nexus (a GitHub release asset). Use instead of `nexus`. |
 | `archive` | A local archive, relative to the recipe, for a manual download. Use instead of `nexus`. |
 | `files` | File names on the mod page. Exact match first, then substring. Omit for the primary main file. |
 | `fomod` | `{ "Group" = ["Option"] }`, or `"Step/Group"` when a group name repeats. |
 | `target` | `"data"` (default), `"game-root"` (next to FalloutNV.exe), or `"manual"` with `steps`. |
 | `subdir` | One folder inside the archive that is a complete install, or one of several `.fomod` packages. |
-| `enabled = false` | Keep the entry for reference without installing it. |
+| `enabled = false` | Keep the entry for reference without installing it (disables an existing MO2 entry). |
 
 ## Workflow
 
@@ -145,8 +148,10 @@ Recipe fields you will use:
 
 - Never invent a Nexus ID, file name or FOMOD option. If you did not see it in
   pipmod output this session, look it up.
-- Never use `--force` unless the person agrees after you explain what it
-  replaces. The old folder goes into Pip's backup, not the bin.
+- Never use `--force` or `--replace-foreign` unless the person agrees after you
+  explain what it replaces. The old folder goes into `.pip-mod-backups`, not the
+  bin. Use `--ignore-running` only if the running process check is a false
+  positive and the person confirms MO2 and the game are closed.
 - Mods pipmod did not install are the person's. Leave them alone. Pip keeps
   its own mods in a block at the top of `modlist.txt` and leaves the rest
   where they are, including output mods from patchers.

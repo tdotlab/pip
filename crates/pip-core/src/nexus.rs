@@ -174,6 +174,7 @@ impl Nexus {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
+            .max_redirects(0)
             .user_agent(format!("{}/{} (+https://github.com/tdotlab/pip)", crate::APP_NAME, crate::APP_VERSION))
             .build()
             .into();
@@ -277,24 +278,70 @@ impl Nexus {
         expected: Option<u64>,
         progress: &mut dyn FnMut(u64),
     ) -> Result<u64> {
-        download(&self.agent, url, dest, expected, progress)
+        download(&plain_agent(), url, dest, expected, progress)
     }
 }
 
-/// Nexus puts the file name into download links as it is, spaces and all,
-/// which `ureq` rejects. Percent-encode what a URL cannot carry and leave
-/// everything else, including existing `%XX` escapes, alone.
+const MAX_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Nexus puts the file name into download links as it is, spaces, `#`, `%`, etc.,
+/// which `ureq` rejects or misparses as fragments/escapes. Encode unsafe bytes in
+/// the path while keeping `?query` escapes intact.
 fn encode_url(url: &str) -> String {
-    let mut out = String::with_capacity(url.len());
-    for b in url.bytes() {
+    let (head, query) = match url.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (url, None),
+    };
+    let mut out = String::with_capacity(url.len() + 16);
+    let hb = head.as_bytes();
+    let mut i = 0;
+    while i < hb.len() {
+        let b = hb[i];
         match b {
-            0..=0x20 | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | 0x7f.. => {
+            0..=0x20 | b'"' | b'#' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | 0x7f.. => {
                 out.push_str(&format!("%{b:02X}"));
+            }
+            b'%' => {
+                let valid_hex = i + 2 < hb.len() && hb[i + 1].is_ascii_hexdigit() && hb[i + 2].is_ascii_hexdigit();
+                if valid_hex {
+                    out.push('%');
+                } else {
+                    out.push_str("%25");
+                }
             }
             _ => out.push(b as char),
         }
+        i += 1;
+    }
+    if let Some(q) = query {
+        out.push('?');
+        for b in q.bytes() {
+            match b {
+                0..=0x20 | b'"' | b'#' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | 0x7f.. => {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+                _ => out.push(b as char),
+            }
+        }
     }
     out
+}
+
+fn resolve_redirect(base: &str, location: &str) -> Result<String> {
+    if location.starts_with("https://") || location.starts_with("http://") {
+        return Ok(location.to_string());
+    }
+    let after_scheme = base.strip_prefix("https://").ok_or_else(|| anyhow!("invalid base URL: {base}"))?;
+    let origin_end = after_scheme.find('/').map(|i| "https://".len() + i).unwrap_or(base.len());
+    let origin = &base[..origin_end];
+    if location.starts_with("//") {
+        return Ok(format!("https:{location}"));
+    }
+    if location.starts_with('/') {
+        return Ok(format!("{origin}{location}"));
+    }
+    let path_end = base.split(['?', '#']).next().unwrap_or(base).rfind('/').unwrap_or(origin_end);
+    Ok(format!("{}/{location}", &base[..path_end]))
 }
 
 /// Plain download, also used for non-Nexus `url` sources.
@@ -305,7 +352,34 @@ pub fn download(
     expected: Option<u64>,
     progress: &mut dyn FnMut(u64),
 ) -> Result<u64> {
-    let resp = agent.get(encode_url(url)).call().map_err(|e| explain(e, "download"))?;
+    let mut cur = url.to_string();
+    let resp = {
+        let mut hops = 0usize;
+        loop {
+            crate::recipe::validate_url(&cur)?;
+            let encoded = encode_url(&cur);
+            let mut r = agent.get(&encoded).call().map_err(|e| explain(e, "download"))?;
+            let status = r.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                hops += 1;
+                if hops > 5 {
+                    bail!("too many redirects while downloading {url}");
+                }
+                let loc = r
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| anyhow!("redirect without Location header while downloading {cur}"))?;
+                cur = resolve_redirect(&cur, loc)?;
+                let _ = r.body_mut();
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                bail!("download failed with HTTP {status}");
+            }
+            break r;
+        }
+    };
     let (_, body) = resp.into_parts();
     let mut reader = body.into_reader();
     if let Some(parent) = dest.parent() {
@@ -315,35 +389,51 @@ pub fn download(
         "{}.part",
         dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
     ));
-    let mut out = std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
-    let mut buf = vec![0u8; 1 << 16];
-    let mut total = 0u64;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let cap = expected.unwrap_or(MAX_DOWNLOAD_BYTES);
+    let stream_res = (|| -> Result<u64> {
+        let mut out = std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+        let mut buf = vec![0u8; 1 << 16];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > cap {
+                if let Some(exp) = expected {
+                    bail!("download size exceeded expected {exp} bytes for {}", dest.display());
+                }
+                bail!("download exceeded maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes) for {}", dest.display());
+            }
+            out.write_all(&buf[..n])?;
+            progress(total);
         }
-        out.write_all(&buf[..n])?;
-        total += n as u64;
-        progress(total);
-    }
-    out.flush()?;
-    drop(out);
-    if let Some(exp) = expected {
-        // Callers pass only exact byte sizes (Nexus `size_in_bytes`), never
-        // the rounded `size_kb`.
-        if exp != total {
-            let _ = std::fs::remove_file(&part);
-            bail!("download size mismatch for {}: expected {exp} bytes, got {total}", dest.display());
+        out.flush()?;
+        drop(out);
+        if let Some(exp) = expected {
+            // Callers pass only exact byte sizes (Nexus `size_in_bytes`), never
+            // the rounded `size_kb`.
+            if exp != total {
+                bail!("download size mismatch for {}: expected {exp} bytes, got {total}", dest.display());
+            }
         }
+        std::fs::rename(&part, dest)?;
+        Ok(total)
+    })();
+    if stream_res.is_err() {
+        let _ = std::fs::remove_file(&part);
     }
-    std::fs::rename(&part, dest)?;
-    Ok(total)
+    stream_res
 }
 
 pub fn plain_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_recv_body(Some(Duration::from_secs(1800)))
+        .max_redirects(0)
+        .http_status_as_error(false)
         .user_agent(format!("{}/{}", crate::APP_NAME, crate::APP_VERSION))
         .build()
         .into()
@@ -495,10 +585,10 @@ mod tests {
     }
 
     #[test]
-    fn download_links_with_spaces_become_valid_urls() {
-        let raw = "https://cdn.example/130/58277/JIP LN [x] é-1.7z?md5=a%2Bb&expires=1";
+    fn download_links_with_spaces_hashes_and_percent_become_valid_urls() {
+        let raw = "https://cdn.example/130/58277/Patch #1 100% [x] é-1.7z?md5=a%2Bb&expires=1";
         let url = encode_url(raw);
-        assert_eq!(url, "https://cdn.example/130/58277/JIP%20LN%20[x]%20%C3%A9-1.7z?md5=a%2Bb&expires=1");
+        assert_eq!(url, "https://cdn.example/130/58277/Patch%20%231%20100%25%20[x]%20%C3%A9-1.7z?md5=a%2Bb&expires=1");
         assert!(url.parse::<ureq::http::Uri>().is_ok(), "{url}");
     }
 

@@ -4,14 +4,20 @@
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 function inline(s) {
-  return esc(s)
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
+  const codeSpans = [];
+  const tokenized = s.replace(/`([^`]+)`/g, (_, code) => {
+    const idx = codeSpans.push(`<code>${esc(code)}</code>`) - 1;
+    return `\u0000CODE${idx}\u0000`;
+  });
+  return esc(tokenized)
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+    .replace(/\[([^\]]+)\]\((https:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
+    .replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)]);
 }
 
 export function render(text) {
+  if (!text) return "";
   const out = [];
   let list = null;
   let para = [];

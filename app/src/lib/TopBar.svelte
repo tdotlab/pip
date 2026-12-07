@@ -1,5 +1,5 @@
 <script>
-  import { app, pack, install, toInstall, toApply, fixLoadOrder, play, selectPack, openRecipe, newPack } from "./state.svelte.js";
+  import { app, pack, builder, install, toInstall, toApply, fixLoadOrder, play, selectPack, openRecipe, newPack } from "./state.svelte.js";
   import { bytes, modSize, plural } from "./format.js";
   import Menu from "./Menu.svelte";
 
@@ -29,37 +29,61 @@
 
 <header class="top">
   <div class="brand">
-    <svg width="22" height="22" viewBox="0 0 64 64" aria-hidden="true">
-      <rect x="4" y="4" width="56" height="56" rx="12" fill="#2e2b27" stroke="#4a4540" />
-      <circle cx="32" cy="32" r="10" fill="#f2a93b" />
+    <svg width="24" height="24" viewBox="0 0 64 64" aria-hidden="true">
+      <defs>
+        <linearGradient id="top-die" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#242424" />
+          <stop offset="1" stop-color="#141414" />
+        </linearGradient>
+      </defs>
+      <rect x="4" y="4" width="56" height="56" rx="13" fill="url(#top-die)" stroke="#343434" stroke-width="2" />
+      <circle cx="32" cy="32" r="10.5" fill="#c94642" />
     </svg>
     <span class="word">Pip</span>
   </div>
 
   <div class="pack">
-    <Menu items={packItems} class="btn quiet packbtn" width={280}>
+    <Menu items={packItems} class="btn quiet packbtn" width={290}>
       {#snippet button()}<span class="packname">{pack.name || (pack.loaded ? "Open a pack" : "…")}</span>{/snippet}
     </Menu>
     {#if mo2}
-      <span class="into weak">into <span class="strongish">{mo2.instance}</span>, profile {mo2.profile}</span>
+      <span class="into">
+        <span class="weak">into</span>
+        <span class="targetpill">
+          <span class="strongish">{mo2.instance}</span>
+          <span class="sep">·</span>
+          <span class="weak">{mo2.profile}</span>
+        </span>
+      </span>
     {:else if pack.loaded}
       <span class="into todo">No Mod Organizer instance found</span>
     {/if}
   </div>
 
   <div class="actions">
-    <button class="btn" title="Start New Vegas through Mod Organizer 2" onclick={play} disabled={!mo2 || !!inst}>Play</button>
+    <button class="btn" title="Start New Vegas through Mod Organizer 2" onclick={play} disabled={!mo2 || !!inst}>
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+        <path d="M2.5 1.8l7.5 4.2-7.5 4.2V1.8z" />
+      </svg>
+      <span>Play</span>
+    </button>
+
     {#if pack.installing}
       <button class="btn primary installing" disabled aria-live="polite">
         <span class="bar" style:width="{progress}%"></span>
         <span class="lbl">{installLabel}</span>
       </button>
     {:else if pack.proposal}
-      <button class="btn primary" onclick={() => (app.builderOpen = true)} title="Accept or discard Builder's changes first">Builder's changes are waiting</button>
+      <button class="btn primary" onclick={() => (app.builderOpen = true)} title="Accept or discard Builder's changes first">
+        Builder's changes are waiting
+      </button>
     {:else if pending.length}
       <button class="btn primary" onclick={install} title="Download and install into Mod Organizer 2">
-        Install {pending.length} {pending.length === 1 ? "mod" : "mods"}
-        <span class="size">{bytes(pendingSize)}</span>
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 2.5v8M4.75 7.5L8 10.75l3.25-3.25M3 13.25h10" />
+        </svg>
+        <span>Install {pending.length} {pending.length === 1 ? "mod" : "mods"}</span>
+        <span class="size mono">{bytes(pendingSize)}</span>
       </button>
     {:else if ticks.length}
       <button class="btn primary" onclick={install} title="Switch mods on or off in Mod Organizer 2 to match the list">
@@ -70,32 +94,70 @@
         {app.checking ? "Fixing…" : "Fix load order"}
       </button>
     {:else}
-      <button class="btn primary" disabled title="Everything in the list is installed">Up to date</button>
+      <button class="btn primary" disabled title="Everything in the list is installed">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3.5 8.5l3 3 6-6.5" />
+        </svg>
+        <span>Up to date</span>
+      </button>
     {/if}
+
     <button class="btn quiet toggle" class:on={app.builderOpen} aria-pressed={app.builderOpen} onclick={() => (app.builderOpen = !app.builderOpen)}>
-      Builder
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2" y="2.5" width="12" height="11" rx="1.8" />
+        <path d="M10 2.5v11" />
+      </svg>
+      <span>Builder</span>
+      {#if builder.working || pack.proposal}
+        <span class="bdot" class:pulse={builder.working} title={builder.working ? "Builder is working" : "Changes waiting"}></span>
+      {/if}
     </button>
   </div>
 </header>
 
 <style>
   .top {
-    grid-area: top; display: flex; align-items: center; gap: 18px;
+    grid-area: top; display: flex; align-items: center; gap: 16px;
     padding: 0 10px 0 14px; background: var(--side); border-bottom: 1px solid var(--line);
   }
-  .brand { display: flex; align-items: center; gap: 8px; }
-  .word { font: 600 21px/1 var(--cond); color: var(--strong); letter-spacing: .01em; }
-  .pack { display: flex; align-items: center; gap: 4px; min-width: 0; padding-left: 14px; border-left: 1px solid var(--line); height: 26px; }
-  .pack :global(.packbtn) { height: 30px; padding: 0 8px; font: 600 16px var(--cond); color: var(--strong); }
+  .brand { display: flex; align-items: center; gap: 9px; flex: none; }
+  .word { font: 600 20px/1 var(--cond); color: var(--strong); letter-spacing: 0.02em; }
+
+  .pack {
+    display: flex; align-items: center; gap: 6px; min-width: 0;
+    padding-left: 14px; border-left: 1px solid var(--line); height: 26px;
+  }
+  .pack :global(.packbtn) { height: 30px; padding: 0 8px; font: 600 15.5px var(--cond); color: var(--strong); }
   .packname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .into { white-space: nowrap; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; }
-  .strongish { color: var(--text); }
+  .into { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
+  .targetpill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 4px;
+    background: var(--bg); border: 1px solid var(--line-soft);
+  }
+  .strongish { color: var(--text); font-weight: 500; }
+  .sep { color: var(--weak); opacity: 0.6; }
+
   .actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
-  .size { font-weight: 500; opacity: .75; }
-  .installing { position: relative; overflow: hidden; width: 210px; justify-content: center; color: var(--strong) !important; border-color: var(--amber-dim) !important; }
-  .installing .bar { position: absolute; left: 0; top: 0; bottom: 0; background: var(--amber-dim); transition: width .2s linear; }
+  .size { font-weight: 500; font-size: 12px; opacity: 0.82; }
+
+  .installing {
+    position: relative; overflow: hidden; width: 224px; justify-content: center;
+    background: var(--well) !important; color: var(--strong) !important;
+    border-color: var(--accent-dim) !important; opacity: 1 !important;
+  }
+  .installing .bar {
+    position: absolute; left: 0; top: 0; bottom: 0;
+    background: linear-gradient(90deg, rgba(217, 83, 79, 0.28) 0%, rgba(217, 83, 79, 0.45) 100%);
+    transition: width 180ms linear;
+  }
   .installing .lbl { position: relative; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .todo { color: var(--amber); font-size: 13.5px; }
+  .todo { color: var(--accent); font-size: 13px; }
+
   .toggle.on { background: var(--raised); border-color: var(--line); color: var(--strong); }
-  @media (max-width: 760px) { .into { display: none; } }
+  .bdot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
+  .bdot.pulse { animation: bdot-pulse 1.1s ease-in-out infinite; }
+  @keyframes bdot-pulse { 50% { opacity: 0.25; } }
+
+  @media (max-width: 780px) { .into { display: none; } }
 </style>

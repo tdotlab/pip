@@ -4,6 +4,7 @@
 
 import * as backend from "./backend.js";
 import * as agent from "./agent.js";
+import { cancelRecording } from "./speech.svelte.js";
 
 export const app = $state({
   tab: "mods",
@@ -45,6 +46,7 @@ export const builder = $state({
   threads: [],
   threadId: null,
   turns: [],
+  draft: "",
   working: false,
   activeTurn: null,
 });
@@ -152,14 +154,20 @@ export async function reloadPack() {
   if (p) applyPack(p);
 }
 
+let switchSeq = 0;
+
 async function switchTo(get) {
+  const seq = ++switchSeq;
   const view = await guard(get);
-  if (!view) return;
+  if (!view || seq !== switchSeq) return;
   applyPack(view);
-  app.packs = (await guard(backend.listPacks)) ?? app.packs;
+  const list = await guard(backend.listPacks);
+  if (seq !== switchSeq) return;
+  if (list) app.packs = list;
   // Builder's conversations and any edit it left belong to the pack.
   newThread();
   await loadThreads();
+  if (seq !== switchSeq) return;
   await checkProposal();
 }
 
@@ -233,6 +241,8 @@ export async function install() {
   if (r) {
     pack.report = r.report;
     applyPack(r.pack);
+  } else {
+    await reloadPack();
   }
   refreshSetup();
   refreshPlugins();
@@ -243,8 +253,11 @@ export async function play() {
 }
 
 export async function openFolder(which) {
-  const f = await guard(backend.folders);
-  if (f?.[which]) await guard(() => backend.openPath(f[which]));
+  await guard(() => backend.openFolder(which));
+}
+
+export async function openExternalUrl(url) {
+  await guard(() => backend.openUrl(url));
 }
 
 // --- Builder ---------------------------------------------------------------
@@ -253,9 +266,12 @@ export async function openFolder(which) {
 // against its state before the turn and the change shows as a proposal.
 
 let pendingUserText = "";
+let awaitingNewThread = false;
+let earlyEvents = [];
 let deciding = false;
 let checkRetryTimer = null;
 let watcherStarted = false;
+let syncingProposal = false;
 
 export const USAGE_URL = "https://chatgpt.com/settings/usage";
 export const EFFORTS = ["low", "medium", "high"];
@@ -273,7 +289,8 @@ function startProposalWatcher() {
   if (watcherStarted || typeof window === "undefined") return;
   watcherStarted = true;
   const sync = async () => {
-    if (!pack.path || builder.working || deciding) return;
+    if (!pack.path || builder.working || deciding || syncingProposal) return;
+    syncingProposal = true;
     try {
       const peek = await backend.proposalPeek();
       if ((peek ?? null) !== (pack.proposal?.revision ?? null)) {
@@ -281,6 +298,8 @@ function startProposalWatcher() {
       }
     } catch {
       // Ignore transient peek errors; the next poll or focus retries.
+    } finally {
+      syncingProposal = false;
     }
   };
   setInterval(sync, 4000);
@@ -318,7 +337,12 @@ export const retryModels = loadModels;
 
 /** The saved model and effort if they are still offered, else the first model. */
 function pickModel() {
-  const saved = JSON.parse(localStorage.getItem("pip.builder") || "{}");
+  let saved = {};
+  try {
+    saved = JSON.parse(localStorage.getItem("pip.builder") || "{}");
+  } catch {
+    saved = {};
+  }
   const m = builder.models.find((x) => x.id === saved.model) ?? builder.models[0];
   builder.model = m?.id ?? null;
   builder.effort = EFFORTS.includes(saved.effort) ? saved.effort : "medium";
@@ -357,9 +381,13 @@ async function checkProposal() {
     clearTimeout(checkRetryTimer);
     checkRetryTimer = null;
   }
+  const hadProposal = !!pack.proposal;
   try {
     pack.proposal = (await backend.proposalCheck()) ?? null;
     attachProposal();
+    if (hadProposal && !pack.proposal) {
+      await reloadPack();
+    }
   } catch (e) {
     const msg = String(e?.message ?? e);
     if (msg.toLowerCase().includes("in progress")) {
@@ -375,7 +403,13 @@ async function checkProposal() {
 
 function attachProposal() {
   const p = pack.proposal;
-  if (!p || p.threadId !== builder.threadId) return;
+  if (!p) {
+    for (const t of builder.turns) {
+      if (t.approval?.state === "pending") delete t.approval;
+    }
+    return;
+  }
+  if (p.threadId !== builder.threadId) return;
   if (builder.turns.some((t) => t.approval?.state === "pending")) {
     for (const t of builder.turns) if (t.approval?.state === "pending") t.approval.proposal = p;
     return;
@@ -398,6 +432,7 @@ export async function cancelSignIn() {
 }
 
 export async function signOut() {
+  cancelRecording();
   await guard(agent.logout);
   builder.models = [];
   await refreshAccount();
@@ -416,16 +451,31 @@ export async function send(text) {
     app.error = "Open a pack first. Builder works on the open pack.";
     return;
   }
+  const isNew = !builder.threadId;
   builder.working = true;
   pendingUserText = text;
+  if (isNew) {
+    awaitingNewThread = true;
+    earlyEvents = [];
+  }
   try {
     const r = await agent.send({ threadId: builder.threadId, text, model: builder.model, effort: builder.effort });
+    awaitingNewThread = false;
     if (!builder.threadId) {
       builder.threadId = r.threadId;
       if (!builder.threads.some((t) => t.id === r.threadId)) builder.threads.unshift({ id: r.threadId, preview: text.slice(0, 80), updatedAt: Date.now() / 1000 });
     }
     ensureTurn(r.turnId);
+    const buffered = earlyEvents;
+    earlyEvents = [];
+    for (const ev of buffered) {
+      if (!ev.params?.threadId || ev.params.threadId === r.threadId) {
+        onMessage(ev);
+      }
+    }
   } catch (e) {
+    awaitingNewThread = false;
+    earlyEvents = [];
     app.error = String(e?.message ?? e);
     builder.working = false;
   }
@@ -470,6 +520,10 @@ function onMessage(msg) {
   }
   if (msg.method === "account/updated") {
     refreshAccount();
+    return;
+  }
+  if (awaitingNewThread && !builder.threadId && p.threadId) {
+    earlyEvents.push(msg);
     return;
   }
   // Notifications about another conversation are not shown.
@@ -542,13 +596,25 @@ export async function decide(turn, accept) {
   if (!pack.proposal || deciding) return;
   const revision = pack.proposal.revision;
   deciding = true;
-  const view = await guard(() => (accept ? backend.proposalAccept(revision) : backend.proposalDiscard(revision)));
-  deciding = false;
-  if (!view) {
+  let view;
+  let failed = false;
+  try {
+    view = await (accept ? backend.proposalAccept(revision) : backend.proposalDiscard(revision));
+  } catch (e) {
+    app.error = String(e?.message ?? e);
+    failed = true;
+  } finally {
+    deciding = false;
+  }
+  if (failed) {
     await checkProposal();
     return;
   }
-  applyPack(view);
+  if (view) {
+    applyPack(view);
+  } else {
+    await reloadPack();
+  }
   pack.proposal = null;
   for (const t of builder.turns) {
     if (t.approval?.state !== "pending") continue;

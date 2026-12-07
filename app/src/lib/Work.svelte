@@ -52,7 +52,7 @@
     {#if live}
       <span class="dot"></span>
       <span class="now">{running ? label(running) : "Thinking"}</span>
-      <span class="time">{duration(now - startedAt)}</span>
+      <span class="time mono">{duration(now - startedAt)}</span>
     {:else}
       <span class="done">Worked for {duration((completedAt ?? Date.now()) - startedAt)}</span>
       {#if counts}<span class="counts">{counts}</span>{/if}
@@ -84,23 +84,27 @@
 </div>
 
 <style>
-  .work { margin: 0 0 10px; border: 1px solid var(--line-soft); border-radius: 6px; background: rgba(0, 0, 0, .12); }
+  .work {
+    margin: 0 0 10px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--bg);
+  }
+  .work.live { border-color: var(--accent-dim); }
   .sum {
     display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 5px 10px;
     border: 0; background: none; text-align: left; cursor: pointer; color: var(--weak); font-size: 13px;
   }
   .sum:hover { color: var(--text); }
-  .tw { flex: none; transition: transform .12s; }
+  .tw { flex: none; transition: transform 120ms ease; }
   .tw.closed { transform: rotate(-90deg); }
-  .done { color: var(--text); }
+  .done { color: var(--text); font-weight: 500; }
   .counts { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bad { color: var(--error); }
   .now { color: var(--strong); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .time { margin-left: auto; }
-  .dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--amber); animation: pulse 1.1s ease-in-out infinite; }
-  @keyframes pulse { 50% { opacity: .25; } }
+  .time { margin-left: auto; font-size: 12px; }
+  .dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--accent); animation: pulse 1.1s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: 0.25; } }
 
-  .steps { list-style: none; margin: 0; padding: 2px 10px 8px 27px; border-top: 1px solid var(--line-soft); }
+  .steps { list-style: none; margin: 0; padding: 4px 10px 8px 27px; border-top: 1px solid var(--line-soft); }
   .step { padding: 4px 0; font-size: 13px; }
   .thought { margin: 0; color: var(--weak); font-style: italic; line-height: 1.45; }
   .line { display: flex; align-items: baseline; gap: 8px; min-width: 0; width: 100%; }
@@ -108,15 +112,15 @@
   .q { color: var(--weak); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cmd { border: 0; background: none; padding: 0; text-align: left; cursor: pointer; color: inherit; align-items: center; }
   .c { color: var(--strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .c.edit { color: var(--amber); }
+  .c.edit { color: var(--accent); }
   .cmd:disabled { cursor: default; }
-  .cmd:hover:not(:disabled) .c { color: var(--amber); }
-  .state { width: 7px; height: 7px; border-radius: 2px; flex: none; background: var(--ok); }
+  .cmd:hover:not(:disabled) .c { color: var(--accent); }
+  .state { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--ok); }
   .state.failed { background: var(--error); }
-  .state.inProgress { background: var(--amber); animation: pulse 1.1s ease-in-out infinite; }
+  .state.inProgress { background: var(--accent); animation: pulse 1.1s ease-in-out infinite; }
   .out {
-    margin: 6px 0 4px 15px; padding: 8px 10px; max-height: 220px; overflow: auto;
-    background: var(--well); border: 1px solid var(--line-soft); border-radius: 4px;
+    margin: 6px 0 4px 14px; padding: 8px 10px; max-height: 220px; overflow: auto;
+    background: var(--well); border: 1px solid var(--line-soft); border-radius: 5px;
     font: 11.5px/1.5 var(--mono); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere;
   }
 </style>

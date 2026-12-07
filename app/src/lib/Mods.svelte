@@ -76,12 +76,29 @@
 </script>
 
 <div class="toolbar">
-  <input class="field filter" type="search" placeholder="Filter by name, category or Nexus ID" bind:value={filter} aria-label="Filter mods" />
+  <div class="filterbox">
+    <svg class="sicon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+      <circle cx="7" cy="7" r="4.5" />
+      <path d="M10.5 10.5L13.5 13.5" />
+    </svg>
+    <input class="field filter" type="text" placeholder="Filter by name, category or Nexus ID" bind:value={filter} aria-label="Filter mods" />
+    {#if filter}
+      <button type="button" class="clearbtn" aria-label="Clear filter" onclick={() => (filter = "")}>
+        <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+          <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" />
+        </svg>
+      </button>
+    {/if}
+  </div>
   <div class="summary">
-    <span>{plural(active.length, "mod")}</span>
-    <span class="weak">{bytes(total)}</span>
-    {#if stepsLeft}<button class="todo" onclick={() => jump((r) => r.mod.target === "manual" && r.mod.status === "todo")}>{plural(stepsLeft, "step")} to do</button>{/if}
-    {#if pack.proposal}<button class="todo" onclick={() => jump((r) => r.change)}>Builder suggested changes</button>{/if}
+    <span class="stat">{plural(active.length, "mod")}</span>
+    <span class="weak mono stat-sz">{bytes(total)}</span>
+    {#if stepsLeft}
+      <button class="pill" onclick={() => jump((r) => r.mod.target === "manual" && r.mod.status === "todo")}>{plural(stepsLeft, "step")} to do</button>
+    {/if}
+    {#if pack.proposal}
+      <button class="pill" onclick={() => jump((r) => r.change)}>Builder suggested changes</button>
+    {/if}
   </div>
 </div>
 
@@ -95,7 +112,7 @@
     <button class="sep" onclick={() => (collapsed[g.key] = !collapsed[g.key])} aria-expanded={!collapsed[g.key]}>
       <svg class="tw" class:closed={collapsed[g.key]} width="9" height="9" viewBox="0 0 9 9"><path d="M1 2.5l3.5 3.5L8 2.5" fill="none" stroke="currentColor" stroke-width="1.5" /></svg>
       <span class="cat">{g.cat}</span>
-      <span class="count">{g.rows.length}</span>
+      <span class="count mono">{g.rows.length}</span>
     </button>
     {#if !collapsed[g.key]}
       {#each g.rows as r (r.mod.name)}
@@ -117,7 +134,7 @@
           onclick={() => selectMod(m.name)}
           onkeydown={() => {}}
         >
-          <span class="c-n">{r.change === "add" ? "+" : r.index}</span>
+          <span class="c-n mono">{r.change === "add" ? "+" : r.index}</span>
           <span class="c-on">
             {#if m.target === "manual"}
               <span class="stepmark" class:done={m.status === "done"} title={m.status === "done" ? "Done" : "Manual step"}></span>
@@ -131,10 +148,10 @@
             {#if Object.keys(m.fomod || {}).length}<span class="tag">Installer choices</span>{/if}
           </span>
           <span class="c-src">
-            {#if src.id}<span class="weak">Nexus</span> {src.id}{:else}<span class="weak">{src.kind}</span>{/if}
+            {#if src.id}<span class="weak">Nexus</span> <span class="mono">{src.id}</span>{:else}<span class="weak">{src.kind}</span>{/if}
           </span>
-          <span class="c-ver">{m.version ?? ""}</span>
-          <span class="c-size">{bytes(modSize(m))}</span>
+          <span class="c-ver mono">{m.version ?? ""}</span>
+          <span class="c-size mono">{bytes(modSize(m))}</span>
           <span class="c-st">
             {#if r.change === "add"}<span class="st pending">Suggested</span>
             {:else if r.change === "remove"}<span class="st pending">To remove</span>
@@ -153,71 +170,92 @@
 {/if}
 
 <style>
-  .toolbar { display: flex; align-items: center; gap: 14px; padding: 10px 12px; flex: none; }
-  .filter { width: 320px; max-width: 45%; }
-  .summary { margin-left: auto; display: flex; gap: 14px; font-size: 13.5px; white-space: nowrap; overflow: hidden; }
-  .todo { color: var(--amber); border: 0; background: none; padding: 0; cursor: pointer; }
-  .todo:hover { text-decoration: underline; }
+  .toolbar { display: flex; align-items: center; gap: 14px; padding: 9px 12px; flex: none; }
+  .filterbox { position: relative; width: 320px; max-width: 45%; display: flex; align-items: center; }
+  .sicon { position: absolute; left: 10px; color: var(--weak); pointer-events: none; }
+  .filter { width: 100%; padding-left: 30px; padding-right: 26px; }
+  .clearbtn {
+    position: absolute; right: 5px; display: grid; place-items: center;
+    width: 20px; height: 20px; border: 0; border-radius: 3px;
+    background: transparent; color: var(--weak); cursor: pointer;
+  }
+  .clearbtn:hover { background: var(--hover); color: var(--strong); }
+
+  .summary { margin-left: auto; display: flex; align-items: center; gap: 12px; font-size: 13.5px; white-space: nowrap; overflow: hidden; }
+  .stat { color: var(--text); }
+  .stat-sz { font-size: 12.5px; }
+  .pill {
+    padding: 2px 9px; border-radius: 999px; cursor: pointer; font-size: 12.5px; font-weight: 500;
+    background: var(--accent-soft); border: 1px solid var(--accent-dim); color: var(--accent);
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .pill:hover { background: rgba(217, 83, 79, 0.18); border-color: var(--accent); }
 
   .table { flex: 1; min-height: 120px; overflow: auto; border-top: 1px solid var(--line); outline: none; }
-  .table:focus-visible { box-shadow: inset 0 0 0 1px var(--amber-dim); }
+  .table:focus-visible { box-shadow: inset 0 0 0 1px var(--accent-dim); }
   .head, .row {
     display: grid;
-    grid-template-columns: 42px 30px minmax(220px, 1fr) 120px 110px 76px 104px;
+    grid-template-columns: 44px 30px minmax(220px, 1fr) 124px 110px 78px 108px;
     align-items: center; padding-right: 10px;
   }
   .head {
     position: sticky; top: 0; z-index: 2; height: 30px;
     background: var(--raised); border-bottom: 1px solid var(--line);
-    color: var(--weak); font: 500 13.5px var(--cond);
+    color: var(--weak); font: 500 13px var(--cond); letter-spacing: 0.01em;
   }
-  .row { height: 30px; border-bottom: 1px solid var(--line-soft); cursor: default; }
+  .row { height: 31px; border-bottom: 1px solid var(--line-soft); cursor: default; transition: background 60ms ease; }
   .row:nth-of-type(even) { background: var(--row-alt); }
   .row:hover { background: var(--hover); }
-  .row.sel { background: var(--select); }
+  .row.sel { background: var(--select); box-shadow: inset 2px 0 0 var(--accent); }
   .row.sel .nm { color: var(--strong); }
-  .c-n { text-align: right; padding-right: 10px; color: var(--weak); font-size: 12.5px; }
-  .c-on { display: flex; justify-content: center; }
-  .c-name { display: flex; align-items: center; gap: 8px; min-width: 0; padding-right: 10px; }
-  .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
-  .c-src, .c-ver { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 8px; }
-  .c-size { font-size: 13px; text-align: right; padding-right: 16px; color: var(--text); }
-  .head .c-size { color: var(--weak); }
-  .tag { flex: none; font-size: 11.5px; padding: 0 5px; line-height: 17px; border: 1px solid var(--line); border-radius: 3px; color: var(--weak); }
 
-  .st { font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
-  .st::before { content: ""; width: 7px; height: 7px; border-radius: 2px; background: currentColor; }
+  .c-n { text-align: right; padding-right: 10px; color: var(--weak); font-size: 12px; }
+  .c-on { display: flex; justify-content: center; }
+  .c-name { display: flex; align-items: center; gap: 7px; min-width: 0; padding-right: 10px; }
+  .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  .c-src, .c-ver { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 8px; }
+  .c-size { font-size: 12.5px; text-align: right; padding-right: 16px; color: var(--text); }
+  .head .c-size, .head .c-ver { font-family: var(--cond); font-size: 13px; color: var(--weak); }
+
+  .tag {
+    flex: none; font-size: 11px; padding: 0 6px; line-height: 17px;
+    background: var(--side); border: 1px solid var(--line); border-radius: 3px; color: var(--weak);
+  }
+
+  .st { font-size: 12.5px; display: inline-flex; align-items: center; gap: 6px; }
+  .st::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
   .st.installed, .st.done { color: var(--weak); }
   .st.installed::before { display: none; }
-  .st.new, .st.update, .st.todo, .st.pending { color: var(--amber); }
+  .st.new, .st.update, .st.todo, .st.pending { color: var(--accent); }
   .st.disabled { color: var(--weak); }
   .st.disabled::before { background: none; border: 1px solid currentColor; }
 
   .row.off .nm, .row.off .c-src, .row.off .c-ver, .row.off .c-size { color: var(--weak); }
   .row.step .nm { font-style: italic; }
-  .stepmark { width: 11px; height: 11px; border: 1.5px solid var(--amber); border-radius: 50%; }
+  .stepmark { width: 11px; height: 11px; border: 1.5px solid var(--accent); border-radius: 50%; }
   .stepmark.done { border-color: var(--weak); background: var(--weak); }
 
-  .row.add { background: rgba(242, 169, 59, .07); box-shadow: inset 3px 0 0 var(--amber); }
-  .row.add .c-n { color: var(--amber); font-weight: 600; }
-  .row.add.sel { background: rgba(242, 169, 59, .16); }
+  .row.add { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+  .row.add .c-n { color: var(--accent); font-weight: 600; }
+  .row.add.sel { background: rgba(217, 83, 79, 0.18); }
   .row.remove .nm { text-decoration: line-through; color: var(--weak); }
-  .row.remove { box-shadow: inset 3px 0 0 var(--amber); }
+  .row.remove { box-shadow: inset 3px 0 0 var(--accent); }
+  .row.change { box-shadow: inset 3px 0 0 var(--accent); }
 
   .sep {
-    display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 12px 0 18px;
-    background: var(--bg); border: 0; border-bottom: 1px solid var(--line); text-align: left; cursor: pointer;
+    display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 12px 0 16px;
+    background: var(--side); border: 0; border-bottom: 1px solid var(--line); text-align: left; cursor: pointer;
     position: sticky; top: 30px; z-index: 1;
   }
   .sep:hover .cat { color: var(--strong); }
-  .cat { font: 600 14px var(--cond); color: var(--text); }
-  .count { font-size: 12.5px; color: var(--weak); }
-  .tw { color: var(--weak); transition: transform .12s; }
+  .cat { font: 600 13.5px var(--cond); color: var(--text); letter-spacing: 0.01em; }
+  .count { font-size: 11.5px; color: var(--weak); margin-left: auto; }
+  .tw { color: var(--weak); transition: transform 120ms ease; }
   .tw.closed { transform: rotate(-90deg); }
   .empty { padding: 24px; color: var(--weak); }
 
   @media (max-width: 900px) {
-    .head, .row { grid-template-columns: 36px 28px minmax(160px, 1fr) 0 0 70px 96px; }
-    .c-src, .c-ver { visibility: hidden; }
+    .head, .row { grid-template-columns: 36px 28px minmax(140px, 1fr) 70px 96px; }
+    .c-src, .c-ver { display: none; }
   }
 </style>

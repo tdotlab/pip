@@ -42,8 +42,21 @@ pub struct Options {
     pub dry_run: bool,
     /// Proceed while MO2 runs, and replace mod folders Pip did not create.
     pub force: bool,
+    /// Proceed even while MO2 or New Vegas is running.
+    pub ignore_running: bool,
+    /// Replace existing mod folders Pip did not create (backing them up first).
+    pub replace_foreign: bool,
     /// Add these mods without disabling Pip mods missing from the lock.
     pub partial: bool,
+}
+
+impl Options {
+    pub fn allow_running(&self) -> bool {
+        self.force || self.ignore_running
+    }
+    pub fn allow_foreign(&self) -> bool {
+        self.force || self.replace_foreign
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,7 +186,10 @@ impl DataView {
     fn new(inst: &Instance, profile: &Profile, replaced: &HashSet<String>) -> Result<DataView> {
         let mut base: Vec<PathBuf> = inst.game_data().into_iter().collect();
         for e in profile.modlist()? {
-            if e.state == ModState::Enabled && !replaced.contains(&e.name.to_lowercase()) {
+            if e.state == ModState::Enabled
+                && !replaced.contains(&e.name.to_lowercase())
+                && crate::paths::check_single_name(&e.name, "modlist entry").is_ok()
+            {
                 base.push(inst.mods_dir.join(&e.name));
             }
         }
@@ -193,7 +209,7 @@ impl DataView {
         if !from_pack && !has(&self.base) {
             return FileState::Missing;
         }
-        let lower = file.to_lowercase();
+        let lower = crate::paths::components(file).join("/").to_lowercase();
         let is_plugin = lower.ends_with(".esp") || lower.ends_with(".esm");
         // Pip ticks every plugin of the mods it installs.
         if !is_plugin || from_pack || self.ticked.contains(&lower) { FileState::Active } else { FileState::Inactive }
@@ -213,21 +229,24 @@ fn cache_path(m: &LockedMod, f: &LockedFile, inst: &Instance) -> Result<PathBuf>
     Ok(inst.pip_dir().join("cache").join(key))
 }
 
+fn cache_valid(f: &LockedFile, cache: &Path) -> Option<String> {
+    let dest = cache.join("archive").join(&f.file_name);
+    let have = fs::metadata(&dest).ok().map(|m| m.len())?;
+    if !f.size.is_none_or(|size| have == size) {
+        return None;
+    }
+    let saved = fs::read_to_string(cache.join("sha256")).ok()?;
+    if f.sha256.as_ref().is_some_and(|expected| expected != &saved) {
+        return None;
+    }
+    let actual = crate::lock::archive_sha256(&dest).ok()?;
+    (actual == saved).then_some(saved)
+}
+
 /// Whether this exact source has an intact cached archive.
 pub fn archive_cached(m: &LockedMod, f: &LockedFile, inst: &Instance) -> bool {
     let Ok(cache) = cache_path(m, f, inst) else { return false };
-    cache_valid(f, &cache) || existing_download_matches(f, inst)
-}
-
-fn cache_valid(f: &LockedFile, cache: &Path) -> bool {
-    let dest = cache.join("archive").join(&f.file_name);
-    let have = fs::metadata(&dest).ok().map(|m| m.len());
-    have.is_some()
-        && f.size.is_none_or(|size| have == Some(size))
-        && fs::read_to_string(cache.join("sha256")).ok().is_some_and(|saved| {
-            f.sha256.as_ref().is_none_or(|expected| expected == &saved)
-                && crate::lock::archive_sha256(&dest).ok().as_deref() == Some(saved.as_str())
-        })
+    cache_valid(f, &cache).is_some() || existing_download_matches(f, inst)
 }
 
 fn existing_download_matches(f: &LockedFile, inst: &Instance) -> bool {
@@ -239,13 +258,20 @@ fn existing_download_matches(f: &LockedFile, inst: &Instance) -> bool {
 
 // Publish a separate, non-authoritative copy for MO2 and Builder. Never
 // overwrite an existing archive or metadata, even on same-size collisions.
-fn publish_download(m: &LockedMod, f: &LockedFile, inst: &Instance, cache: &Path, archive: &Path) -> Result<()> {
+fn publish_download(
+    m: &LockedMod,
+    f: &LockedFile,
+    inst: &Instance,
+    cache: &Path,
+    archive: &Path,
+    archive_sha256: &str,
+) -> Result<()> {
     let marker = cache.join("published");
     if let Ok(name) = fs::read_to_string(&marker)
         && check_mod_folder_name(&name).is_ok()
     {
         let prior = inst.downloads_dir.join(name);
-        if prior.is_file() && crate::lock::archive_sha256(&prior)? == crate::lock::archive_sha256(archive)? {
+        if prior.is_file() && crate::lock::archive_sha256(&prior)? == archive_sha256 {
             if let Some((mid, fid)) = m.nexus_mod.zip(f.file_id) {
                 let mut meta_os = prior.as_os_str().to_owned();
                 meta_os.push(".meta");
@@ -357,70 +383,78 @@ fn fetch(
         let cache = cache_path(m, f, inst)?;
         let dest = cache.join("archive").join(&f.file_name);
         let digest = cache.join("sha256");
-        let fresh = cache_valid(f, &cache);
-        if !fresh {
-            let reuse = existing_download_matches(f, inst);
-            if !reuse {
-                log(&format!(
-                    "downloading {} ({})",
-                    f.file_name,
-                    f.size.map(human).unwrap_or_else(|| "size unknown".into())
-                ));
-            }
-            fs::create_dir_all(&cache)?;
-            // Never trust an interrupted or failed download as a cache hit.
-            fs::remove_file(&digest).ok();
-            let pending = cache.join("pending");
-            if pending.exists() {
-                fs::remove_dir_all(&pending)?;
-            }
-            fs::create_dir_all(&pending)?;
-            let temp = pending.join(&f.file_name);
-            let downloaded = if reuse {
-                fs::copy(inst.downloads_dir.join(&f.file_name), &temp).map_err(Into::into)
-            } else {
-                match (m.nexus_mod, f.file_id, &f.url) {
-                    (Some(mid), Some(fid), _) => remote.fetch_nexus(mid, fid, &temp, f.size),
-                    (_, _, Some(url)) => remote.fetch_url(url, &temp, f.size),
-                    _ => unreachable!(),
+        let cached_hash = cache_valid(f, &cache);
+        let hash = match cached_hash {
+            Some(h) => h,
+            None => {
+                let reuse = existing_download_matches(f, inst);
+                if !reuse {
+                    log(&format!(
+                        "downloading {} ({})",
+                        f.file_name,
+                        f.size.map(human).unwrap_or_else(|| "size unknown".into())
+                    ));
                 }
-            };
-            if let Err(e) = downloaded {
-                fs::remove_dir_all(&pending).ok();
-                return Err(e);
+                fs::create_dir_all(&cache)?;
+                // Never trust an interrupted or failed download as a cache hit.
+                fs::remove_file(&digest).ok();
+                let pending = cache.join("pending");
+                if pending.exists() {
+                    crate::paths::remove_dir_all_force(&pending)?;
+                }
+                fs::create_dir_all(&pending)?;
+                let temp = pending.join(&f.file_name);
+                let downloaded = if reuse {
+                    fs::copy(inst.downloads_dir.join(&f.file_name), &temp).map_err(Into::into)
+                } else {
+                    match (m.nexus_mod, f.file_id, &f.url) {
+                        (Some(mid), Some(fid), _) => remote.fetch_nexus(mid, fid, &temp, f.size),
+                        (_, _, Some(url)) => remote.fetch_url(url, &temp, f.size),
+                        _ => unreachable!(),
+                    }
+                };
+                if let Err(e) = downloaded {
+                    crate::paths::remove_dir_all_force(&pending).ok();
+                    return Err(e);
+                }
+                let size = fs::metadata(&temp)?.len();
+                if f.size.is_some_and(|expected| size != expected) {
+                    crate::paths::remove_dir_all_force(&pending).ok();
+                    bail!("downloaded {} has unexpected size", f.file_name);
+                }
+                let hash = crate::lock::archive_sha256(&temp)?;
+                if f.sha256.as_ref().is_some_and(|expected| expected != &hash) {
+                    crate::paths::remove_dir_all_force(&pending).ok();
+                    bail!("archive {} has an unexpected digest", f.file_name);
+                }
+                fs::create_dir_all(dest.parent().unwrap())?;
+                if dest.exists() {
+                    crate::paths::clear_readonly(&dest);
+                    fs::remove_file(&dest)?;
+                }
+                fs::rename(&temp, &dest)?;
+                if let (Some(mid), Some(fid)) = (m.nexus_mod, f.file_id) {
+                    mo2::write_download_meta(
+                        &dest,
+                        mid,
+                        fid,
+                        &f.display_name,
+                        m.nexus_name.as_deref().unwrap_or(&m.name),
+                        f.version.as_deref(),
+                    )?;
+                }
+                fs::write(&digest, &hash)?;
+                if reuse {
+                    fs::write(cache.join("published"), &f.file_name).ok();
+                }
+                crate::paths::remove_dir_all_force(&pending).ok();
+                if !reuse {
+                    report.downloaded.push(f.file_name.clone());
+                }
+                hash
             }
-            let size = fs::metadata(&temp)?.len();
-            if f.size.is_some_and(|expected| size != expected) {
-                fs::remove_dir_all(&pending).ok();
-                bail!("downloaded {} has unexpected size", f.file_name);
-            }
-            let hash = crate::lock::archive_sha256(&temp)?;
-            if f.sha256.as_ref().is_some_and(|expected| expected != &hash) {
-                fs::remove_dir_all(&pending).ok();
-                bail!("archive {} has an unexpected digest", f.file_name);
-            }
-            fs::create_dir_all(dest.parent().unwrap())?;
-            if dest.exists() {
-                fs::remove_file(&dest)?;
-            }
-            fs::rename(&temp, &dest)?;
-            if let (Some(mid), Some(fid)) = (m.nexus_mod, f.file_id) {
-                mo2::write_download_meta(
-                    &dest,
-                    mid,
-                    fid,
-                    &f.display_name,
-                    m.nexus_name.as_deref().unwrap_or(&m.name),
-                    f.version.as_deref(),
-                )?;
-            }
-            fs::write(&digest, hash)?;
-            fs::remove_dir_all(&pending).ok();
-            if !reuse {
-                report.downloaded.push(f.file_name.clone());
-            }
-        }
-        publish_download(m, f, inst, &cache, &dest)?;
+        };
+        publish_download(m, f, inst, &cache, &dest, &hash)?;
         out.push(dest);
     }
     Ok(out)
@@ -458,13 +492,13 @@ fn replace_dir(staged: &Path, target: &Path) -> Result<Option<PathBuf>, SwapErro
         }
     };
     if let Err(e) = test_failure("candidate-copy").and_then(|_| crate::paths::copy_merge(staged, &candidate)) {
-        fs::remove_dir_all(&candidate).ok();
+        crate::paths::remove_dir_all_force(&candidate).ok();
         return Err(e.into());
     }
     let had_target = fs::symlink_metadata(target).is_ok();
     if !had_target {
         if let Err(e) = test_failure("final-rename").and_then(|_| fs::rename(&candidate, target).map_err(Into::into)) {
-            fs::remove_dir_all(&candidate).ok();
+            crate::paths::remove_dir_all_force(&candidate).ok();
             return Err(SwapError {
                 needs_recovery: false,
                 err: e.context(format!("installing {}", target.display())),
@@ -475,27 +509,27 @@ fn replace_dir(staged: &Path, target: &Path) -> Result<Option<PathBuf>, SwapErro
     let physical_parent = match fs::canonicalize(parent) {
         Ok(path) => path,
         Err(e) => {
-            fs::remove_dir_all(&candidate).ok();
+            crate::paths::remove_dir_all_force(&candidate).ok();
             return Err(e.into());
         }
     };
     let Some(backup_parent) = physical_parent.parent() else {
-        fs::remove_dir_all(&candidate).ok();
+        crate::paths::remove_dir_all_force(&candidate).ok();
         return Err(anyhow!("mods directory has no same-volume parent for backups").into());
     };
     let backup_root = backup_parent.join(".pip-mod-backups");
     if let Err(e) = fs::create_dir_all(&backup_root) {
-        fs::remove_dir_all(&candidate).ok();
+        crate::paths::remove_dir_all_force(&candidate).ok();
         return Err(e.into());
     }
     match fs::canonicalize(&backup_root) {
         Ok(path) if !path.starts_with(&physical_parent) => {}
         Ok(_) => {
-            fs::remove_dir_all(&candidate).ok();
+            crate::paths::remove_dir_all_force(&candidate).ok();
             return Err(anyhow!("backup directory resolves inside the mods directory").into());
         }
         Err(e) => {
-            fs::remove_dir_all(&candidate).ok();
+            crate::paths::remove_dir_all_force(&candidate).ok();
             return Err(e.into());
         }
     }
@@ -511,7 +545,7 @@ fn replace_dir(staged: &Path, target: &Path) -> Result<Option<PathBuf>, SwapErro
         n += 1;
     };
     if let Err(e) = fs::rename(target, &backup) {
-        fs::remove_dir_all(&candidate).ok();
+        crate::paths::remove_dir_all_force(&candidate).ok();
         return Err(SwapError {
             needs_recovery: false,
             err: anyhow::Error::from(e).context(format!("backing up {}", target.display())),
@@ -521,7 +555,7 @@ fn replace_dir(staged: &Path, target: &Path) -> Result<Option<PathBuf>, SwapErro
         .and_then(|_| test_failure("rename-and-rollback"))
         .and_then(|_| fs::rename(&candidate, target).map_err(Into::into))
     {
-        fs::remove_dir_all(&candidate).ok();
+        crate::paths::remove_dir_all_force(&candidate).ok();
         if let Err(rollback) =
             test_failure("rename-and-rollback").and_then(|_| fs::rename(&backup, target).map_err(Into::into))
         {
@@ -550,6 +584,7 @@ fn install_data_mod(
     let out = staging.join("__out");
     fs::create_dir_all(&out)?;
     let file_state = |f: &str| view.state(f);
+    let mut had_fomod = false;
     for (i, a) in archives.iter().enumerate() {
         let ex = staging.join(format!("x{i}"));
         crate::archive::extract(a, &ex)?;
@@ -557,6 +592,7 @@ fn install_data_mod(
         report.notes.extend(notes.into_iter().map(|n| format!("{}: {n}", m.name)));
         match lay {
             Layout::Fomod { root, config } => {
+                had_fomod = true;
                 let module = fomod::load(&config)?;
                 let res = fomod::resolve(&module, &m.fomod, &file_state)?;
                 report.notes.extend(res.notes.iter().map(|n| format!("{}: {n}", m.name)));
@@ -564,13 +600,13 @@ fn install_data_mod(
                 report.fomod.push(FomodReport { name: m.name.clone(), choices: res.choices });
             }
             Layout::Data { root } => {
-                if !m.fomod.is_empty() {
-                    bail!("recipe gives FOMOD choices but {} has no FOMOD installer", a.display());
-                }
                 crate::paths::copy_merge(&root, &out)?;
             }
         }
-        fs::remove_dir_all(&ex).ok();
+        crate::paths::remove_dir_all_force(&ex).ok();
+    }
+    if !m.fomod.is_empty() && !had_fomod {
+        bail!("recipe gives FOMOD choices for {}, but none of its archives have a FOMOD installer", m.name);
     }
     Ok(out)
 }
@@ -583,26 +619,69 @@ fn install_game_root(
     backup: &Path,
     previous: &[String],
 ) -> Result<Vec<String>> {
-    let prev: HashSet<String> = previous.iter().map(|s| s.to_lowercase()).collect();
-    let mut written = Vec::new();
-    for (i, a) in archives.iter().enumerate() {
-        let ex = staging.join(format!("x{i}"));
-        crate::archive::extract(a, &ex)?;
-        let root = layout::detect_game_root(&ex, m.subdir.as_deref())?;
-        for e in walkdir::WalkDir::new(&root).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
-            let rel = e.path().strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-            let target = crate::paths::join_ci_create(game, &rel)?;
-            if target.is_file() && !prev.contains(&rel.to_lowercase()) {
-                let b = backup.join("game-root").join(&rel);
-                fs::create_dir_all(b.parent().unwrap())?;
-                fs::copy(&target, &b)?;
+    let mut backed_up: HashSet<String> = previous.iter().map(|s| s.to_lowercase()).collect();
+    let mut placed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut written: Vec<String> = previous.to_vec();
+    let mut seen_rel: HashSet<String> = previous.iter().map(|s| s.to_lowercase()).collect();
+
+    let copy_result: Result<()> = (|| {
+        for (i, a) in archives.iter().enumerate() {
+            let ex = staging.join(format!("x{i}"));
+            crate::archive::extract(a, &ex)?;
+            let root = layout::detect_game_root(&ex, m.subdir.as_deref())?;
+            for e in walkdir::WalkDir::new(&root).follow_links(false) {
+                let e = e.with_context(|| format!("scanning extracted game-root files for {}", m.name))?;
+                if e.file_type().is_symlink() {
+                    bail!("refusing symlink in game-root archive for {}: {}", m.name, e.path().display());
+                }
+                if !e.file_type().is_file() {
+                    continue;
+                }
+                let rel = e.path().strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                crate::paths::check_relative(&rel)?;
+                let target = crate::paths::join_ci_create(game, &rel)?;
+                let key = rel.to_lowercase();
+                let mut restore_src = None;
+                if target.is_file() && backed_up.insert(key.clone()) {
+                    let b = backup.join("game-root").join(&rel);
+                    fs::create_dir_all(b.parent().unwrap())?;
+                    fs::copy(&target, &b)?;
+                    restore_src = Some(b);
+                } else if target.is_file() {
+                    let prior_b = backup.join("game-root").join(&rel);
+                    if prior_b.is_file() {
+                        restore_src = Some(prior_b);
+                    }
+                }
+                if let Some(p) = target.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                crate::paths::clear_readonly(&target);
+                fs::copy(e.path(), &target).with_context(|| format!("copying {rel} into the game folder"))?;
+                placed.push((target, restore_src));
+                if seen_rel.insert(key) {
+                    written.push(rel);
+                }
             }
-            if let Some(p) = target.parent() {
-                fs::create_dir_all(p)?;
-            }
-            fs::copy(e.path(), &target).with_context(|| format!("copying {rel} into the game folder"))?;
-            written.push(rel);
+            crate::paths::remove_dir_all_force(&ex).ok();
         }
+        Ok(())
+    })();
+
+    if let Err(err) = copy_result {
+        for (target, backup_src) in placed.into_iter().rev() {
+            match backup_src {
+                Some(b) if b.is_file() => {
+                    crate::paths::clear_readonly(&target);
+                    let _ = fs::copy(b, &target);
+                }
+                _ => {
+                    crate::paths::clear_readonly(&target);
+                    let _ = fs::remove_file(&target);
+                }
+            }
+        }
+        return Err(err);
     }
     Ok(written)
 }
@@ -618,7 +697,7 @@ pub fn collect_plugins(
         dirs.push(d);
     }
     for e in modlist.iter().rev() {
-        if e.state == ModState::Enabled {
+        if e.state == ModState::Enabled && crate::paths::check_single_name(&e.name, "modlist entry").is_ok() {
             dirs.push(inst.mods_dir.join(&e.name));
         }
     }
@@ -676,10 +755,20 @@ fn date_plugins(order: &[String], infos: &HashMap<String, PluginInfo>, backup: &
     }
     fs::create_dir_all(backup)?;
     fs::write(backup.join("plugin-dates.json"), serde_json::to_string_pretty(&old)? + "\n")?;
+    let mut applied: Vec<(PathBuf, SystemTime)> = Vec::new();
     for (path, want) in &changes {
-        plugins::set_modified(path, *want).with_context(|| {
-            format!("setting the date of {}; close the game and Mod Organizer, then try again", path.display())
-        })?;
+        let prev = fs::metadata(path).and_then(|m| m.modified()).ok();
+        if let Err(e) = plugins::set_modified(path, *want) {
+            for (p, orig) in applied.into_iter().rev() {
+                let _ = plugins::set_modified(&p, orig);
+            }
+            return Err(e).with_context(|| {
+                format!("setting the date of {}; close the game and Mod Organizer, then try again", path.display())
+            });
+        }
+        if let Some(orig) = prev {
+            applied.push((path.clone(), orig));
+        }
     }
     Ok(changes.len())
 }
@@ -709,10 +798,10 @@ fn writable(inst: &Instance, opts: &Options) -> Result<()> {
             inst.game_name.as_deref().unwrap_or("unknown-game")
         );
     }
-    if !opts.force
+    if !opts.allow_running()
         && !opts.dry_run
         && !cfg!(test)
-        && let Some(why) = mo2::busy()
+        && let Some(why) = mo2::check_busy()?
     {
         bail!(why);
     }
@@ -790,13 +879,7 @@ fn update_plugins(
 }
 
 fn check_mod_folder_name(name: &str) -> Result<()> {
-    if name.trim().is_empty()
-        || name.ends_with(['.', ' '])
-        || name.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control())
-    {
-        bail!("{name:?} cannot be a mod folder name");
-    }
-    Ok(())
+    crate::paths::check_single_name(name, "mod folder name")
 }
 
 pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, log: &dyn Fn(&str)) -> Result<Report> {
@@ -807,7 +890,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
         if let Some(subdir) = &m.subdir {
             crate::paths::check_relative(subdir)?;
         }
-        if m.target == Target::Manual || (m.target == Target::GameRoot && !m.enabled) {
+        if m.target == Target::Manual || !m.enabled {
             continue;
         }
         for f in &m.files {
@@ -854,7 +937,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
             .collect()
     };
     let mut replaced = previously.clone();
-    replaced.extend(lock.mods.iter().filter(|m| m.target == Target::Data).map(|m| m.name.to_lowercase()));
+    replaced.extend(lock.mods.iter().filter(|m| m.target == Target::Data && m.enabled).map(|m| m.name.to_lowercase()));
     let mut view = DataView::new(inst, &profile, &replaced)?;
 
     for (index, m) in lock.mods.iter().enumerate() {
@@ -865,17 +948,21 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
             .map(|m| inst.mods_dir.join(&m.name))
             .collect();
         if m.target == Target::Manual {
-            report.manual.push(ManualStep {
-                name: m.name.clone(),
-                steps: m.steps.clone().unwrap_or_default(),
-                link: m.nexus_mod.map(nexus_link),
-            });
+            if m.enabled {
+                report.manual.push(ManualStep {
+                    name: m.name.clone(),
+                    steps: m.steps.clone().unwrap_or_default(),
+                    link: m.nexus_mod.map(nexus_link),
+                });
+            }
             continue;
         }
-        // A game-folder mod has no MO2 switch, so disabled means not placed.
-        // Files from an earlier enabled run stay (removal is not built yet).
-        if m.target == Target::GameRoot && !m.enabled {
-            report.notes.push(format!("{} is disabled in the recipe; nothing put in the game folder", m.name));
+        if !m.enabled {
+            if m.target == Target::GameRoot {
+                report.notes.push(format!("{} is disabled in the recipe; nothing put in the game folder", m.name));
+            } else {
+                report.notes.push(format!("{} is disabled in the recipe; skipped", m.name));
+            }
             continue;
         }
         let rec = state.mods.get(&key);
@@ -887,10 +974,10 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
                 for f in &m.files {
                     if f.local.is_none()
                         && let Ok(cache) = cache_path(m, f, inst)
-                        && cache_valid(f, &cache)
+                        && let Some(hash) = cache_valid(f, &cache)
                     {
                         let archive = cache.join("archive").join(&f.file_name);
-                        publish_download(m, f, inst, &cache, &archive)?;
+                        publish_download(m, f, inst, &cache, &archive, &hash)?;
                     }
                 }
             }
@@ -898,7 +985,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
             continue;
         }
         let foreign = m.target == Target::Data && mod_dir.exists() && rec.is_none();
-        if foreign && !opts.force {
+        if foreign && !opts.allow_foreign() {
             bail!(
                 "mods\\{} exists and was not installed by Pip; rename it, or pass --force to move it into the backup",
                 m.name
@@ -919,7 +1006,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
         let archives = fetch(m, inst, remote, &mut report, log)?;
         let staging = staging_root.join(&m.name);
         if staging.exists() {
-            fs::remove_dir_all(&staging)?;
+            crate::paths::remove_dir_all_force(&staging)?;
         }
         fs::create_dir_all(&staging)?;
         match m.target {
@@ -945,8 +1032,14 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
                 {
                     use std::io::Write;
                     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&journal)?;
-                    file.write_all(serde_json::to_string_pretty(&journal_data)?.as_bytes())?;
-                    file.sync_all()?;
+                    let write_res = file
+                        .write_all(serde_json::to_string_pretty(&journal_data)?.as_bytes())
+                        .and_then(|_| file.sync_all());
+                    drop(file);
+                    if let Err(e) = write_res {
+                        fs::remove_file(&journal).ok();
+                        return Err(e.into());
+                    }
                 }
                 let replaced = match replace_dir(&out, &mod_dir) {
                     Ok(replaced) => replaced,
@@ -968,8 +1061,30 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
                 let saved =
                     test_failure("after-swap").and_then(|_| test_failure("before-save")).and_then(|_| state.save(inst));
                 if let Err(e) = saved {
-                    let restore = fs::remove_dir_all(&mod_dir)
-                        .and_then(|_| if let Some(ref old) = replaced { fs::rename(old, &mod_dir) } else { Ok(()) });
+                    let failed_aside = backup_root
+                        .as_ref()
+                        .map(|r| r.join(format!(".pip-failed-{}-{}", m.name, crate::paths::timestamp())));
+                    let restore = (|| -> std::io::Result<()> {
+                        if let Some(aside) = &failed_aside
+                            && mod_dir.exists()
+                        {
+                            let _ = fs::create_dir_all(aside.parent().unwrap());
+                            if fs::rename(&mod_dir, aside).is_err() {
+                                crate::paths::remove_dir_all_force(&mod_dir)?;
+                            }
+                        } else if mod_dir.exists() {
+                            crate::paths::remove_dir_all_force(&mod_dir)?;
+                        }
+                        if let Some(ref old) = replaced {
+                            fs::rename(old, &mod_dir)?;
+                        }
+                        if let Some(aside) = &failed_aside
+                            && aside.exists()
+                        {
+                            let _ = crate::paths::remove_dir_all_force(aside);
+                        }
+                        Ok(())
+                    })();
                     if let Err(rollback) = restore {
                         bail!(
                             "{e:#}; rollback failed: {rollback}; previous folder: {}; repair before retrying",
@@ -996,7 +1111,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
             }
             Target::Manual => unreachable!(),
         }
-        fs::remove_dir_all(&staging).ok();
+        crate::paths::remove_dir_all_force(&staging).ok();
         report.installed.push(m.name.clone());
         // Save after every mod so an interrupted run resumes cleanly.
         if m.target != Target::Data {
@@ -1011,10 +1126,15 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
 
     profile.backup(&backup.join("profile"))?;
     report.backup = Some(backup.clone());
-    let data_mods: Vec<&LockedMod> = lock.mods.iter().filter(|m| m.target == Target::Data).collect();
+    let data_mods: Vec<&LockedMod> = lock
+        .mods
+        .iter()
+        .filter(|m| m.target == Target::Data && (m.enabled || inst.mods_dir.join(&m.name).is_dir()))
+        .collect();
     let managed: Vec<(String, bool)> = data_mods.iter().map(|m| (m.name.clone(), m.enabled)).collect();
     for k in &previously {
         report.notes.push(format!("{}: no longer in the pack; disabled, folder kept", state.mods[k].name));
+        state.mods.remove(k);
     }
     for (k, r) in &state.mods {
         if r.target == Target::GameRoot && !in_lock.contains(k) && !opts.partial {
@@ -1030,7 +1150,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
         state.pack = Some(lock.pack.clone());
     }
     state.save(inst)?;
-    fs::remove_dir_all(&staging_root).ok();
+    crate::paths::remove_dir_all_force(&staging_root).ok();
     Ok(report)
 }
 
@@ -2009,5 +2129,102 @@ pub(crate) mod tests {
         }
         assert!(!inst.mods_dir.join("EscapeMod").exists());
         assert!(!inst.game_path.unwrap().join("nvse_loader.exe").exists());
+    }
+
+    #[test]
+    fn disabled_manual_and_data_mods_are_skipped_and_mixed_fomod_plus_data_works() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let arch = t.path().join("arch");
+        fs::create_dir_all(&arch).unwrap();
+        let xml = r#"<config><installSteps><installStep name="S"><optionalFileGroups>
+          <group name="Opt" type="SelectExactlyOne"><plugins>
+            <plugin name="Pick"><description/><files><file source="pick.txt"/></files><typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+          </plugins></group>
+        </optionalFileGroups></installStep></installSteps></config>"#;
+        make_zip(&arch.join("fomod.zip"), &[("fomod/ModuleConfig.xml", xml.as_bytes()), ("pick.txt", b"one")]);
+        make_zip(&arch.join("ini.zip"), &[("extra.ini", b"two")]);
+        make_zip(&arch.join("disabled.zip"), &[("no.txt", b"no")]);
+
+        let mut remote = FakeRemote::default();
+        remote.add(
+            1,
+            "Combo",
+            vec![
+                (11, "Main", "fomod.zip", Some(arch.join("fomod.zip"))),
+                (12, "INI", "ini.zip", Some(arch.join("ini.zip"))),
+            ],
+        );
+        remote.add(2, "DisabledData", vec![(21, "Off", "disabled.zip", Some(arch.join("disabled.zip")))]);
+
+        let recipe = t.path().join("p.toml");
+        fs::write(
+            &recipe,
+            r#"
+            [pack]
+            name = "P"
+            [[mod]]
+            name = "Combo"
+            nexus = 1
+            files = ["Main", "INI"]
+            fomod = { "Opt" = ["Pick"] }
+            [[mod]]
+            name = "OffData"
+            nexus = 2
+            enabled = false
+            [[mod]]
+            name = "OffManual"
+            target = "manual"
+            steps = "Should stay hidden"
+            enabled = false
+            "#,
+        )
+        .unwrap();
+        let (lock, _) = plan(&recipe, &remote).unwrap();
+        let rep = apply(&lock, &inst, &remote, &Options::default(), &|_| {}).unwrap();
+        assert!(rep.manual.is_empty());
+        assert_eq!(rep.installed, vec!["Combo"]);
+        assert!(!inst.mods_dir.join("OffData").exists());
+        assert!(inst.mods_dir.join("Combo/pick.txt").is_file());
+        assert!(inst.mods_dir.join("Combo/extra.ini").is_file());
+    }
+
+    #[test]
+    fn readonly_mod_rollback_and_game_root_overlap_backup_work() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let game = inst.game_path.clone().unwrap();
+        fs::write(game.join("shared.dll"), b"original").unwrap();
+
+        let ro_zip = t.path().join("ro.zip");
+        make_zip(&ro_zip, &[("a.txt", b"old")]);
+        let old_lock = single_archive_lock(&ro_zip, "RO", BTreeMap::new(), None).unwrap();
+        apply(&old_lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).unwrap();
+        let installed_file = inst.mods_dir.join("RO/a.txt");
+        let mut perms = fs::metadata(&installed_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&installed_file, perms).unwrap();
+
+        make_zip(&ro_zip, &[("a.txt", b"new")]);
+        let new_lock = single_archive_lock(&ro_zip, "RO", BTreeMap::new(), None).unwrap();
+        FAIL_AT.with(|f| f.set("after-swap"));
+        assert!(apply(&new_lock, &inst, &FakeRemote::default(), &Options::default(), &|_| {}).is_err());
+        FAIL_AT.with(|f| f.set(""));
+        assert_eq!(fs::read(&installed_file).unwrap(), b"old");
+
+        // Overlapping files across two archives in one game-root mod preserve original game backup.
+        let gr1 = t.path().join("gr1.zip");
+        let gr2 = t.path().join("gr2.zip");
+        make_zip(&gr1, &[("shared.dll", b"v1")]);
+        make_zip(&gr2, &[("shared.dll", b"v2")]);
+        let mut remote = FakeRemote::default();
+        remote.add(9, "GR", vec![(91, "One", "gr1.zip", Some(gr1)), (92, "Two", "gr2.zip", Some(gr2))]);
+        let recipe = t.path().join("gr.toml");
+        fs::write(&recipe, "[pack]\nname='G'\n[[mod]]\nname='GR'\nnexus=9\ntarget='game-root'\nfiles=['One','Two']\n")
+            .unwrap();
+        let (glock, _) = plan(&recipe, &remote).unwrap();
+        let grep = apply(&glock, &inst, &remote, &Options::default(), &|_| {}).unwrap();
+        assert_eq!(fs::read(game.join("shared.dll")).unwrap(), b"v2");
+        assert_eq!(fs::read(grep.backup.unwrap().join("game-root/shared.dll")).unwrap(), b"original");
     }
 }

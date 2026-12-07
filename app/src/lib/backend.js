@@ -103,6 +103,8 @@ export async function setEnabled(name, enabled) {
   if (inApp) return invoke("set_enabled", { name, enabled });
   const m = mock.mods.find((x) => x.name === name);
   m.enabled = enabled;
+  m.changed = m.target === "data";
+  mock.planned = false;
   if (m.target === "manual") m.status = enabled ? "todo" : "disabled";
   else if (!enabled) m.status = "disabled";
   else if (m.status === "disabled") m.status = "installed";
@@ -141,8 +143,11 @@ export async function install(onProgress) {
     }
     onProgress({ phase: "install", current: m.name, done, total });
     m.status = "installed";
+    m.changed = false;
     m.files.forEach((f) => (f.downloaded = true));
   }
+  mock.planned = true;
+  for (const m of mock.mods) m.changed = false;
   return { report: { installed: list.map((m) => m.name) }, pack: structuredClone(mock) };
 }
 
@@ -151,14 +156,8 @@ export async function play() {
   if (inApp) return invoke("play");
 }
 
-export async function openPath(path) {
-  if (inApp && path) return invoke("open_path", { path });
-}
-
-/** { downloads, mods, pack } folders, any of them null. */
-export async function folders() {
-  if (inApp) return invoke("folders");
-  return { downloads: null, mods: null, pack: null };
+export async function openFolder(which) {
+  if (inApp && which) return invoke("open_folder", { which });
 }
 
 /** Open an https page (ChatGPT usage settings, a mod page) in the default browser. */

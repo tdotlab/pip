@@ -17,7 +17,14 @@ use std::time::Duration;
 const MAX_OUTPUT: usize = 30_000;
 
 /// Sites `fetch_page` may read: the mod host, the guide, and GitHub.
-const SITES: &[&str] = &["nexusmods.com", "moddinglinked.com", "github.com", "githubusercontent.com"];
+const EXACT_SITES: &[&str] = &[
+    "nexusmods.com",
+    "www.nexusmods.com",
+    "vivanewvegas.moddinglinked.com",
+    "moddinglinked.com",
+    "github.com",
+    "raw.githubusercontent.com",
+];
 
 /// Where Builder works for one turn.
 pub struct Workspace {
@@ -297,10 +304,34 @@ fn download(inst: &Instance, file: &str) -> Result<PathBuf> {
 }
 
 fn installer_options(inst: &Instance, file: &str) -> Result<String> {
+    use pip_core::archive::FomodProbe;
     use pip_core::layout::{self, Layout};
     let archive = download(inst, file)?;
-    let dir =
-        std::env::temp_dir().join(format!("pip-builder-fomod-{}-{}", std::process::id(), pip_core::paths::timestamp()));
+    match pip_core::archive::read_fomod_config(&archive, None)? {
+        FomodProbe::Xml(bytes) => {
+            return Ok(serde_json::to_string(&pip_core::fomod::parse(&bytes)?)?);
+        }
+        FomodProbe::Plain => {
+            return Ok("No FOMOD installer; it installs as a plain mod.".into());
+        }
+        FomodProbe::ScriptInstaller(script) => {
+            bail!("this archive uses a C# script installer ({script}), which pipmod cannot run");
+        }
+        FomodProbe::NeedsFullExtract => {}
+    }
+    let mut n = 0u64;
+    let dir = loop {
+        let candidate = std::env::temp_dir().join(format!(
+            "pip-builder-fomod-{}-{}-{n}",
+            std::process::id(),
+            pip_core::paths::timestamp()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
     let result = (|| -> Result<String> {
         pip_core::archive::extract(&archive, &dir)?;
         match layout::detect(&dir, None)?.0 {
@@ -308,7 +339,7 @@ fn installer_options(inst: &Instance, file: &str) -> Result<String> {
             Layout::Data { .. } => Ok("No FOMOD installer; it installs as a plain mod.".into()),
         }
     })();
-    std::fs::remove_dir_all(&dir).ok();
+    pip_core::paths::remove_dir_all_force(&dir).ok();
     result
 }
 
@@ -320,7 +351,7 @@ fn allowed(url: &str) -> Result<()> {
     if host.contains(['@', ':']) {
         bail!("that address is not allowed");
     }
-    if SITES.iter().any(|s| host == *s || host.ends_with(&format!(".{s}"))) {
+    if EXACT_SITES.iter().any(|s| host == *s) || host.ends_with(".nexusmods.com") {
         Ok(())
     } else {
         bail!("{host} is not one of the sites Builder may read (Nexus Mods, the Viva New Vegas guide, GitHub)")
@@ -467,6 +498,7 @@ mod tests {
         assert!(allowed("https://www.nexusmods.com/newvegas/mods/66537").is_ok());
         assert!(allowed("https://vivanewvegas.moddinglinked.com/utilities.html").is_ok());
         assert!(allowed("https://raw.githubusercontent.com/a/b/main/README.md").is_ok());
+        assert!(allowed("https://gist.github.com/evil").is_err());
         assert!(allowed("http://www.nexusmods.com/").is_err());
         assert!(allowed("https://evilnexusmods.com/").is_err());
         assert!(allowed("https://nexusmods.com.evil.net/").is_err());

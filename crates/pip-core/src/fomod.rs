@@ -220,6 +220,9 @@ fn parse_dep(n: Node) -> Option<Dep> {
 
 fn parse_composite(n: Node) -> Dep {
     let deps: Vec<Dep> = n.children().filter(|c| c.is_element()).filter_map(parse_dep).collect();
+    if deps.is_empty() {
+        return Dep::All(vec![]);
+    }
     if attr(n, "operator").is_some_and(|o| o.eq_ignore_ascii_case("or")) { Dep::Any(deps) } else { Dep::All(deps) }
 }
 
@@ -385,14 +388,22 @@ fn find_choice<'c>(
     choices: &'c BTreeMap<String, Vec<String>>,
     step: &str,
     group: &str,
+    ambiguous_groups: &HashSet<String>,
     used: &mut HashSet<String>,
+    problems: &mut Vec<String>,
 ) -> Option<&'c Vec<String>> {
     let full = format!("{step}/{group}");
-    for key in [full.as_str(), group] {
-        if let Some((k, v)) = choices.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
-            used.insert(k.clone());
-            return Some(v);
+    if let Some((k, v)) = choices.iter().find(|(k, _)| k.eq_ignore_ascii_case(&full)) {
+        used.insert(k.clone());
+        return Some(v);
+    }
+    if let Some((k, v)) = choices.iter().find(|(k, _)| k.eq_ignore_ascii_case(group)) {
+        used.insert(k.clone());
+        if ambiguous_groups.contains(&group.to_ascii_lowercase()) {
+            problems.push(format!("choice \"{k}\" matches multiple groups named \"{group}\"; use \"{step}/{group}\""));
+            return None;
         }
+        return Some(v);
     }
     None
 }
@@ -411,6 +422,14 @@ pub fn resolve(
     let mut problems = Vec::new();
     let mut known_keys = Vec::new();
 
+    let mut group_counts: HashMap<String, usize> = HashMap::new();
+    for s in &m.steps {
+        for g in &s.groups {
+            *group_counts.entry(g.name.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+    }
+    let ambiguous_groups: HashSet<String> = group_counts.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect();
+
     if let Some(d) = &m.dependencies
         && !env.eval(d)
     {
@@ -427,9 +446,11 @@ pub fn resolve(
             known_keys.push(format!("{}/{}", step.name, g.name));
             let types: Vec<PluginType> = g.plugins.iter().map(|p| env.plugin_type(p)).collect();
             let usable = |i: usize| types[i] != PluginType::NotUsable;
+            let usable_count = (0..g.plugins.len()).filter(|i| usable(*i)).count();
             let mut picked: Vec<usize> = Vec::new();
             let mut defaulted = false;
-            match find_choice(choices, &step.name, &g.name, &mut used) {
+            let explicit = find_choice(choices, &step.name, &g.name, &ambiguous_groups, &mut used, &mut problems);
+            match explicit {
                 Some(names) => {
                     for n in names {
                         match g.plugins.iter().position(|p| p.name.eq_ignore_ascii_case(n.trim())) {
@@ -464,13 +485,17 @@ pub fn resolve(
                     if g.kind == GroupType::SelectAll {
                         picked = (0..g.plugins.len()).filter(|i| usable(*i)).collect();
                     } else {
-                        picked = (0..g.plugins.len())
-                            .filter(|i| matches!(types[*i], PluginType::Required | PluginType::Recommended))
-                            .collect();
-                        if matches!(g.kind, GroupType::SelectExactlyOne | GroupType::SelectAtMostOne)
-                            && picked.len() > 1
-                        {
-                            picked.truncate(1);
+                        let req: Vec<usize> =
+                            (0..g.plugins.len()).filter(|i| types[*i] == PluginType::Required).collect();
+                        let rec: Vec<usize> =
+                            (0..g.plugins.len()).filter(|i| types[*i] == PluginType::Recommended).collect();
+                        if matches!(g.kind, GroupType::SelectExactlyOne | GroupType::SelectAtMostOne) {
+                            if let Some(&i) = req.first().or_else(|| rec.first()) {
+                                picked.push(i);
+                            }
+                        } else {
+                            picked.extend(req);
+                            picked.extend(rec);
                         }
                         // Something must be picked: an ordinary option before
                         // one the installer only calls possibly usable.
@@ -486,14 +511,28 @@ pub fn resolve(
                 }
             }
             if g.kind == GroupType::SelectAll {
-                picked = (0..g.plugins.len()).filter(|i| usable(*i)).collect();
+                let all_usable: Vec<usize> = (0..g.plugins.len()).filter(|i| usable(*i)).collect();
+                if explicit.is_some() && picked.len() < all_usable.len() {
+                    notes.push(format!(
+                        "{}/{}: group is SelectAll, so all usable options were installed",
+                        step.name, g.name
+                    ));
+                }
+                picked = all_usable;
             }
             let n = picked.len();
-            let bad = match g.kind {
-                GroupType::SelectExactlyOne => n != 1,
-                GroupType::SelectAtMostOne => n > 1,
-                GroupType::SelectAtLeastOne => n == 0,
-                _ => false,
+            let bad = if usable_count == 0 {
+                if n == 0 {
+                    notes.push(format!("{}/{}: no usable options here; skipping group", step.name, g.name));
+                }
+                false
+            } else {
+                match g.kind {
+                    GroupType::SelectExactlyOne => n != 1,
+                    GroupType::SelectAtMostOne => n > 1,
+                    GroupType::SelectAtLeastOne => n == 0,
+                    _ => false,
+                }
             };
             if bad {
                 problems.push(format!("{}/{}: {:?} but {} option(s) chosen", step.name, g.name, g.kind, n));
@@ -550,23 +589,40 @@ pub fn install(files: &[FileItem], src_root: &Path, dest: &Path) -> Result<u64> 
     let mut n = 0;
     for f in ordered {
         crate::paths::check_relative(&f.source)?;
-        let src = crate::paths::find_ci(src_root, &f.source)
-            .ok_or_else(|| anyhow!("installer references \"{}\", which is not in the archive", f.source))?;
-        let target_rel = match (&f.destination, f.is_folder) {
+        let src = if crate::paths::components(&f.source).is_empty() {
+            src_root.to_path_buf()
+        } else {
+            crate::paths::find_ci(src_root, &f.source)
+                .ok_or_else(|| anyhow!("installer references \"{}\", which is not in the archive", f.source))?
+        };
+        let target_rel = match (f.destination.as_deref().map(str::trim), f.is_folder) {
             (None, _) => f.source.clone(),
-            (Some(d), true) => d.clone(),
-            (Some(d), false) if d.trim().is_empty() || d.ends_with(['/', '\\']) => {
+            (Some(d), true) => d.to_string(),
+            (Some(d), false) if d.is_empty() || d == "." || d.ends_with(['/', '\\']) => {
                 let name = crate::paths::components(&f.source).last().copied().unwrap_or("").to_string();
-                format!("{d}{name}")
+                if d.is_empty() || d == "." { name } else { format!("{d}{name}") }
             }
-            (Some(d), false) => d.clone(),
+            (Some(d), false) => d.to_string(),
         };
         let target = if crate::paths::components(&target_rel).is_empty() {
             dest.to_path_buf()
         } else {
             crate::paths::join_ci_create(dest, &target_rel)?
         };
-        n += crate::paths::copy_merge(&src, &target)?;
+        // Avoid copying `fomod/` metadata when `<folder source="" destination=""/>` copies root.
+        if f.is_folder && src == src_root {
+            for e in std::fs::read_dir(&src)? {
+                let e = e?;
+                if e.file_name().to_string_lossy().eq_ignore_ascii_case("fomod") {
+                    continue;
+                }
+                let child_target = crate::paths::child_ci(&target, &e.file_name().to_string_lossy())
+                    .unwrap_or_else(|| target.join(e.file_name()));
+                n += crate::paths::copy_merge(&e.path(), &child_target)?;
+            }
+        } else {
+            n += crate::paths::copy_merge(&src, &target)?;
+        }
     }
     Ok(n)
 }
@@ -718,5 +774,56 @@ mod tests {
         assert!(dest.join("alpha.esp").is_file());
         assert!(dest.join("extra.txt").is_file());
         assert_eq!(std::fs::read_to_string(dest.join("config/cond.ini")).unwrap(), "cond");
+    }
+
+    #[test]
+    fn handles_required_after_recommended_empty_or_not_usable_and_dot_destinations() {
+        let xml = r#"<config>
+          <moduleDependencies operator="Or"/>
+          <requiredInstallFiles>
+            <folder source="" destination=""/>
+            <file source="sub/a.esp" destination="."/>
+            <file source="sub/b.esp" destination="   "/>
+          </requiredInstallFiles>
+          <installSteps order="Explicit"><installStep name="S1"><optionalFileGroups order="Explicit">
+            <group name="PickOne" type="SelectExactlyOne"><plugins order="Explicit">
+              <plugin name="Rec"><description/><files/><typeDescriptor><type name="Recommended"/></typeDescriptor></plugin>
+              <plugin name="Req"><description/><files/><typeDescriptor><type name="Required"/></typeDescriptor></plugin>
+            </plugins></group>
+            <group name="AllBad" type="SelectExactlyOne"><plugins order="Explicit">
+              <plugin name="No"><description/><files/><typeDescriptor><type name="NotUsable"/></typeDescriptor></plugin>
+            </plugins></group>
+            <group name="Dup" type="SelectAny"><plugins>
+              <plugin name="Opt"><description/><files/><typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+            </plugins></group>
+          </optionalFileGroups></installStep>
+          <installStep name="S2"><optionalFileGroups>
+            <group name="Dup" type="SelectAny"><plugins>
+              <plugin name="Opt"><description/><files/><typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+            </plugins></group>
+          </optionalFileGroups></installStep></installSteps>
+        </config>"#;
+        let m = parse(xml.as_bytes()).unwrap();
+        let res = resolve(&m, &BTreeMap::new(), &none).unwrap();
+        assert_eq!(res.choices[0].selected, vec!["Req"]);
+        assert!(res.choices[1].selected.is_empty());
+
+        let mut dup = BTreeMap::new();
+        dup.insert("Dup".into(), vec!["Opt".into()]);
+        assert!(resolve(&m, &dup, &none).unwrap_err().to_string().contains("S1/Dup"));
+
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        for p in ["fomod/ModuleConfig.xml", "root.txt", "sub/a.esp", "sub/b.esp"] {
+            let f = src.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let dest = t.path().join("dest");
+        install(&res.files, &src, &dest).unwrap();
+        assert!(dest.join("root.txt").is_file());
+        assert!(dest.join("a.esp").is_file());
+        assert!(dest.join("b.esp").is_file());
+        assert!(!dest.join("fomod").exists());
     }
 }

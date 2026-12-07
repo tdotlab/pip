@@ -16,16 +16,20 @@
 
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn config_dir() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("PIP_CONFIG_DIR") {
+    if let Ok(dir) = std::env::var("PIP_CONFIG_DIR")
+        && !dir.trim().is_empty()
+    {
         return Ok(PathBuf::from(dir));
     }
     if cfg!(windows) {
         let appdata = std::env::var("APPDATA").context("APPDATA is not set")?;
         Ok(PathBuf::from(appdata).join("pip"))
-    } else if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+    } else if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
         Ok(PathBuf::from(xdg).join("pip"))
     } else {
         let home = std::env::var("HOME").context("HOME is not set")?;
@@ -61,13 +65,25 @@ const MO2_OAUTH: &str = "ModOrganizer2_NEXUS_OAUTH_TOKENS";
 
 pub fn load_key() -> Result<(String, KeySource)> {
     let env = std::env::var("NEXUS_API_KEY").ok();
-    let path = key_file()?;
-    let file = fs::read_to_string(&path).ok().map(|k| (k, path));
+    if let Some(k) = nonempty(env.as_deref()) {
+        return Ok((k, KeySource::Env));
+    }
+    let path_res = key_file();
+    let file = match &path_res {
+        Ok(path) => read_saved_key(path).map(|k| (k, path.clone())),
+        Err(_) => None,
+    };
     // Only touch the credential store when nothing earlier answered.
-    let earlier = nonempty(env.as_deref()).is_some() || file.as_ref().is_some_and(|(k, _)| nonempty(Some(k)).is_some());
+    let earlier = file.as_ref().is_some_and(|(k, _)| nonempty(Some(k)).is_some());
     let (mo2_key, mo2_oauth) =
-        if earlier { (None, false) } else { (read_credential(MO2_KEY), read_credential(MO2_OAUTH).is_some()) };
-    pick_key(env, file, mo2_key, mo2_oauth)
+        if earlier { (None, false) } else { (read_credential(MO2_KEY), credential_exists(MO2_OAUTH)) };
+    let res = pick_key(env, file, mo2_key, mo2_oauth);
+    if res.is_err()
+        && let Err(e) = path_res
+    {
+        return Err(e);
+    }
+    res
 }
 
 fn nonempty(s: Option<&str>) -> Option<String> {
@@ -104,6 +120,90 @@ fn pick_key(
     )
 }
 
+const DPAPI_PREFIX: &str = "PIPDPAPI1:";
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+fn read_saved_key(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix(DPAPI_PREFIX) {
+        let encrypted = hex_decode(hex)?;
+        let plain = unprotect(&encrypted).ok()?;
+        let s = String::from_utf8(plain).ok()?;
+        return nonempty(Some(&s));
+    }
+    nonempty(Some(trimmed))
+}
+
+#[cfg(windows)]
+fn protect(data: &[u8]) -> Result<Vec<u8>> {
+    dpapi(data, true)
+}
+#[cfg(windows)]
+fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
+    dpapi(data, false)
+}
+#[cfg(not(windows))]
+fn protect(data: &[u8]) -> Result<Vec<u8>> {
+    Ok(data.to_vec())
+}
+#[cfg(not(windows))]
+fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
+    Ok(data.to_vec())
+}
+
+#[cfg(windows)]
+fn dpapi(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    };
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    // SAFETY: `input` points at `data` for the call; DPAPI allocates `out`,
+    // which is copied and then released with LocalFree.
+    unsafe {
+        let ok = if encrypt {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pbData.is_null() {
+            bail!("Windows could not {} Pip's Nexus key", if encrypt { "protect" } else { "read" });
+        }
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData as _);
+        Ok(v)
+    }
+}
+
 pub fn save_key(key: &str) -> Result<PathBuf> {
     let key = key.trim();
     if key.is_empty() || key.contains(char::is_whitespace) {
@@ -111,8 +211,31 @@ pub fn save_key(key: &str) -> Result<PathBuf> {
     }
     let path = key_file()?;
     fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(&path, key)?;
+    let payload = if cfg!(windows) {
+        format!("{DPAPI_PREFIX}{}", hex_encode(&protect(key.as_bytes())?))
+    } else {
+        key.to_string()
+    };
+    write_private_key(&path, &payload)?;
     Ok(path)
+}
+
+#[cfg(unix)]
+fn write_private_key(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("pip-tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private_key(path: &Path, text: &str) -> Result<()> {
+    crate::mo2::write_atomic(path, text)
 }
 
 /// MO2 writes the credential blob as UTF-16LE without a terminator.
@@ -125,10 +248,8 @@ fn decode_utf16_blob(blob: &[u8]) -> Option<String> {
     nonempty(Some(s.trim_end_matches('\0')))
 }
 
-/// Read a generic credential from Windows Credential Manager. `None` when it
-/// is missing, unreadable, or not on Windows.
 #[cfg(windows)]
-fn read_credential(target: &str) -> Option<String> {
+fn read_credential_blob(target: &str) -> Option<Vec<u8>> {
     use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW};
 
     let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
@@ -146,13 +267,30 @@ fn read_credential(target: &str) -> Option<String> {
             std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
         };
         CredFree(cred as *const _);
-        decode_utf16_blob(&blob)
+        Some(blob)
     }
+}
+
+/// Read a generic credential from Windows Credential Manager. `None` when it
+/// is missing, unreadable, or not on Windows.
+#[cfg(windows)]
+fn read_credential(target: &str) -> Option<String> {
+    decode_utf16_blob(&read_credential_blob(target)?)
+}
+
+#[cfg(windows)]
+fn credential_exists(target: &str) -> bool {
+    read_credential_blob(target).is_some_and(|b| !b.is_empty())
 }
 
 #[cfg(not(windows))]
 fn read_credential(_target: &str) -> Option<String> {
     None
+}
+
+#[cfg(not(windows))]
+fn credential_exists(_target: &str) -> bool {
+    false
 }
 
 #[cfg(test)]

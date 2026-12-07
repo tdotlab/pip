@@ -106,9 +106,10 @@ impl LockedMod {
     /// Changes whenever anything that affects the installed files changes.
     pub fn fingerprint(&self) -> String {
         let v = serde_json::json!({
-            "t": self.target, "f": self.files, "s": self.subdir, "o": self.fomod
+            "n": self.nexus_mod, "t": self.target, "f": self.files, "s": self.subdir, "o": self.fomod
         });
-        format!("{:016x}", fnv1a(v.to_string().as_bytes()))
+        let digest = Sha256::digest(v.to_string().as_bytes());
+        digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     pub fn download_bytes(&self) -> u64 {
@@ -155,7 +156,7 @@ impl Lock {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self)? + "\n";
-        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+        crate::mo2::write_atomic(path, &text)
     }
 
     /// True when the recipe at `recipe_path` changed since this lock was made.
@@ -164,12 +165,7 @@ impl Lock {
         if recipe_hash(&text) != self.recipe_hash {
             return Ok(true);
         }
-        for f in self
-            .mods
-            .iter()
-            .filter(|m| m.target != Target::Manual && (m.target != Target::GameRoot || m.enabled))
-            .flat_map(|m| &m.files)
-        {
+        for f in self.mods.iter().filter(|m| m.enabled && m.target != Target::Manual).flat_map(|m| &m.files) {
             if let Some(path) = &f.local {
                 if f.sha256.is_none() {
                     return Ok(true);
@@ -191,12 +187,33 @@ impl Lock {
 }
 
 fn url_file_name(url: &str) -> Option<String> {
-    let path = url.split(['?', '#']).next()?;
+    let without_query = url.split(['?', '#']).next()?;
+    let after_scheme = without_query.strip_prefix("https://").or_else(|| without_query.strip_prefix("http://"))?;
+    let (_authority, path) = after_scheme.split_once('/')?;
     let last = path.rsplit('/').next()?;
     if last.is_empty() || !last.contains('.') {
         return None;
     }
+    crate::paths::check_single_name(last, "archive file name").ok()?;
     Some(last.to_string())
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            let trimmed = format!(r"\\{rest}");
+            if trimmed.len() < 260 {
+                return PathBuf::from(trimmed);
+            }
+        } else if let Some(rest) = s.strip_prefix(r"\\?\")
+            && rest.len() < 260
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 fn canonicalize_missing(path: &Path) -> Option<PathBuf> {
@@ -217,7 +234,7 @@ fn canonicalize_missing(path: &Path) -> Option<PathBuf> {
                     _ => return None,
                 }
             }
-            return Some(out);
+            return Some(strip_verbatim(out));
         }
         let last = cur.components().next_back()?;
         suffix.push(last);
@@ -317,9 +334,18 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote, previous: Opti
             sha256: None,
         });
     } else if let Some(a) = &m.archive {
+        crate::paths::check_relative(a)?;
+        if crate::paths::components(a).is_empty() {
+            bail!("archive path is empty");
+        }
         let p = recipe_dir.join(a);
         let meta = match std::fs::metadata(&p) {
-            Ok(meta) => meta,
+            Ok(meta) => {
+                if !meta.is_file() {
+                    bail!("archive {} is not a file", p.display());
+                }
+                meta
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let resolved = canonicalize_missing(&p);
                 let old = previous.and_then(|old| if old.files.len() == 1 { old.files.first() } else { None }).filter(
@@ -338,7 +364,7 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote, previous: Opti
             }
             Err(e) => return Err(e).with_context(|| format!("archive {} not found", p.display())),
         };
-        let p = p.canonicalize().unwrap_or(p);
+        let p = strip_verbatim(p.canonicalize().unwrap_or(p));
         let file_name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         lm.files.push(LockedFile {
             file_id: None,
@@ -555,5 +581,19 @@ why = \"x\"
     fn url_names() {
         assert_eq!(url_file_name("https://x.org/a/b/Mod-1.2.7z?dl=1").as_deref(), Some("Mod-1.2.7z"));
         assert_eq!(url_file_name("https://x.org/download"), None);
+        assert_eq!(url_file_name("https://example.com"), None);
+        assert_eq!(url_file_name("https://example.com/"), None);
+        assert_eq!(url_file_name("https://example.com/CON.zip"), None);
+    }
+
+    #[test]
+    fn rejects_unsafe_archive_paths_in_plan() {
+        let t = tempfile::tempdir().unwrap();
+        let recipe = t.path().join("pack.toml");
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\narchive='../../secret.zip'\n").unwrap();
+        assert!(plan(&recipe, &FakeRemote::default()).is_err());
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\narchive='\\\\\\\\attacker\\\\share\\\\x.zip'\n")
+            .unwrap();
+        assert!(plan(&recipe, &FakeRemote::default()).is_err());
     }
 }

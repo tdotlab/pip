@@ -47,13 +47,16 @@ Permissions are the tool list. There is no shell and no general file access:
 
 - the open recipe is the only user file it can write, and only if the result
   still parses and validates;
-- MO2 is read-only: the setup check, the downloads list, and the installer of an
-  archive in the downloads folder (unpacked to a temporary folder);
+- MO2 is read-only: the setup check, the downloads list, and reading
+  `ModuleConfig.xml` from an archive in the downloads folder (in memory for
+  zips, streamed via `7z e -so` for 7z/rar with a temporary fallback only when
+  needed);
 - Nexus search and mod info use the person's Nexus login, inside the app's
   process, so no key is ever in the conversation;
-- `fetch_page` reads https pages on Nexus Mods, the Viva New Vegas guide and
-  GitHub only, and does not follow redirects. The model's hosted web search, if
-  the server offers it, runs at OpenAI and is not bound by that list.
+- `fetch_page` reads `https://` pages on `nexusmods.com` (including
+  subdomains), `vivanewvegas.moddinglinked.com`, and `github.com` only, and does
+  not follow redirects. The model's hosted web search, if the server offers it,
+  runs at OpenAI and is not bound by that list.
 
 Conversations are sent whole each time (`store: false`). Events are
 `{method, params}`: `turn/started`, `item/started`, deltas, `item/completed`,
@@ -78,23 +81,24 @@ edits are still visible on disk before approval.
 |---|---|
 | `recipe` | TOML schema (`[pack]`, `[[mod]]`), offline validation; `set_enabled` edits one mod in place (toml_edit, comments kept) and `diff` compares two versions for the app's proposals. Targets: `data` (MO2 mod), `game-root` (next to FalloutNV.exe), `manual` (steps shown to the user). |
 | `lock` | `plan()` resolves a recipe through the `Remote` trait into a `Lock` (exact file IDs, names, sizes). `recipe_hash` makes stale locks detectable. Fingerprints per mod drive idempotent installs. |
-| `nexus` | Nexus API: v1 REST (`apikey` header) for user, mod, files, download links; v2 GraphQL for search. Downloads stream to `.part` and are size-checked. Implements `Remote`. |
-| `config` | Nexus API key: `NEXUS_API_KEY`, else `%APPDATA%\pip\nexus.key`, else MO2's stored login (Windows Credential Manager, `ModOrganizer2_APIKEY`, UTF-16). |
-| `archive` | Unpack: zip natively (path-traversal safe), everything else through 7-Zip. |
-| `layout` | Decide what in an extracted archive is the Data root: a FOMOD, a `Data` folder, a single wrapper folder, or files as-is. Unpacks FOMM `.fomod` packages; refuses C# script installers unless `subdir` names a folder. |
+| `nexus` | Nexus API: v1 REST (`apikey` header, redirects disabled) for user, mod, files, download links; v2 GraphQL for search. Downloads enforce `https://`, validate up to 5 redirect hops against loopback/private IPs, stream to `.part`, and enforce size limits. Implements `Remote`. |
+| `config` | Nexus API key: non-empty `NEXUS_API_KEY`, else `%APPDATA%\pip\nexus.key` (DPAPI-encrypted `PIPDPAPI1:` on Windows, `0o600` on Unix, with plaintext migration on read), else MO2's stored login (Windows Credential Manager, `ModOrganizer2_APIKEY`, UTF-16). |
+| `archive` | Unpack: zip natively (path-traversal, symlink, entry-count, and size safe), everything else through 7-Zip (with `-sns-` and extracted-tree sanitization), plus targeted FOMOD XML probing. |
+| `layout` | Decide what in an extracted archive is the Data root: a FOMOD, a `Data` folder (preferring nested `Data/` over generic non-game top folders), a single wrapper folder, or files as-is. Unpacks FOMM `.fomod` packages; refuses C# script installers unless `subdir` names a folder. |
 | `fomod` | Parse `ModuleConfig.xml` (UTF-8/UTF-16), resolve choices (recipe choices, else Required/Recommended defaults), evaluate flag/file dependencies (version ones are assumed met), copy files by priority. |
-| `plugins` | Read plugin headers (esplugin), order plugins (base masters, masters, then the rest; stable topological sort over the user's existing order), check masters and limits, and the file date each load order position gets. |
-| `mo2` | Find and read instances (`ModOrganizer.ini`, Qt INI values), parse/merge/write `modlist.txt`, `plugins.txt`, `loadorder.txt`, `meta.ini`, download `.meta`; detect a running MO2 or game. |
-| `apply` | The only writer. It validates lock mod folder names, relative subdirs, remote archive names, and local archive digests before work; fetches into `pip/cache` keyed by source identity and checked against a saved SHA-256, and publishes non-authoritative collision-safe copies (with Nexus `.meta`) into MO2's `downloads/`; unpacks to `pip/staging`; prepares replacements on the mods volume and retains old managed folders in `.pip-mod-backups` beside `mods/`; then copies game-root files with backup, saves state, backs up and updates the profile, and checks plugins. `fix_order()` repairs the profile order, and `apply()`, `fix_order()`, and `health()` all fail closed if `pip/pending-mod-install.json` is present. |
-| `view` | Read-only views for the app: the pack with each mod's install status, the load order with where each plugin comes from and whether `fix_order` would help, setup facts (game, 4GB patch, MO2, xNVSE). |
+| `plugins` | Read plugin headers (esplugin), order plugins (TTW + base masters, masters, then the rest; stable topological sort over the user's existing order), check masters, master-before-plugin order, and limits, and the file date each load order position gets. |
+| `mo2` | Find and read instances (`ModOrganizer.ini`, Qt INI values), validate profile/mod names, parse/merge/write `modlist.txt`, `plugins.txt`, `loadorder.txt`, `meta.ini`, download `.meta`; detect a running MO2 or game via fail-closed System32 `tasklist.exe`. |
+| `apply` | The only writer. It validates lock mod folder names, relative subdirs, remote archive names, and local archive digests before work; fetches into `pip/cache` keyed by source identity and checked against a saved SHA-256, and publishes non-authoritative collision-safe copies (with Nexus `.meta`) into MO2's `downloads/`; unpacks to `pip/staging`; prepares replacements on the mods volume and retains old managed folders in `.pip-mod-backups` beside `mods/`; then transactionally copies game-root files with backup, saves state, backs up and updates the profile, and checks plugins. Granular `ignore_running` and `replace_foreign` flags allow targeted overrides (`force` implies both). `fix_order()` repairs the profile order, and `apply()`, `fix_order()`, and `health()` all fail closed if `pip/pending-mod-install.json` is present. |
+| `view` | Read-only views for the app: the pack with each mod's install status (reflecting lock/recipe drift and missing `modlist.txt` entries), the load order with where each plugin comes from and whether `fix_order` would help, setup facts (game, 4GB patch, MO2, xNVSE). |
 | `paths` | Case-insensitive path lookup and merge, path safety. |
 
 ## On-disk state
 
 `<instance>/pip/state.json` records, per mod Pip installed, its fingerprint and
-(for game-root mods) the files it placed. `pip/backups/<timestamp>/` holds the
-profile files, any folder or game file Pip replaced, and `plugin-dates.json` when
-it changed plugin dates. `pip/staging/` is scratch and is removed after a run.
+(for game-root mods) the files it placed. Replaced mod folders move to
+`.pip-mod-backups/` beside `mods/`, while `pip/backups/<timestamp>/` holds the
+profile files, any game-root file Pip replaced, and `plugin-dates.json` when it
+changed plugin dates. `pip/staging/` is scratch and is removed after a run.
 Remote archives are kept in source-keyed `pip/cache/` (SHA-256 verified) and also
 published to MO2's `downloads/` as collision-safe copies (`.pip-{n}` on name
 conflict) with Nexus `.meta` files. Existing downloads are never overwritten

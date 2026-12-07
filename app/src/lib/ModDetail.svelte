@@ -21,7 +21,12 @@
         {#if m.nexusName && m.nexusName !== m.name}{m.nexusName}{/if}
         {#if m.author}<span class="weak">by</span> {m.author}{/if}
       </span>
-      <a class="nexus" href="https://www.nexusmods.com/newvegas/mods/{m.nexus}" target="_blank" rel="noreferrer">Nexus page</a>
+      <a class="nexus btn quiet small" href="https://www.nexusmods.com/newvegas/mods/{m.nexus}" target="_blank" rel="noreferrer">
+        <span>Nexus page</span>
+        <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3.5 8.5l5-5M4.5 3.5h4v4" />
+        </svg>
+      </a>
     {/if}
     <div class="acts">
       {#if row.change === "add"}
@@ -54,22 +59,30 @@
           <h3>Installs to</h3>
           <p>{where}</p>
         {/if}
+        {#if m.url || m.archive || m.subdir}
+          <h3>Source details</h3>
+          <p class="small mono srcmeta">
+            {#if m.url}URL: {m.url}{/if}
+            {#if m.archive}Archive: {m.archive}{/if}
+            {#if m.subdir}{m.url || m.archive ? " · " : ""}Subdir: {m.subdir}{/if}
+          </p>
+        {/if}
       {/if}
     </div>
 
     {#if m.files?.length}
-      <div class="col">
+      <div class="col sidecol">
         <h3>Files</h3>
         <ul class="files">
           {#each m.files as f}
-            <li><span class="fname">{f.name}</span><span class="weak">{f.version ?? ""}</span><span class="fsize">{bytes(f.size) || "size unknown"}</span></li>
+            <li><span class="fname">{f.name}</span><span class="weak mono">{f.version ?? ""}</span><span class="fsize mono">{bytes(f.size) || "size unknown"}</span></li>
           {/each}
         </ul>
       </div>
     {/if}
 
     {#if choices.length || m.plugins?.length}
-      <div class="col">
+      <div class="col sidecol">
         {#if choices.length}
           <h3>Installer choices</h3>
           <dl class="choices">
@@ -82,7 +95,7 @@
         {#if m.plugins?.length}
           <h3>Plugins</h3>
           <ul class="plain">
-            {#each m.plugins as p}<li>{p}</li>{/each}
+            {#each m.plugins as p}<li class="mono">{p}</li>{/each}
           </ul>
         {/if}
       </div>
@@ -91,27 +104,41 @@
 </section>
 
 <style>
-  .detail { flex: none; height: 232px; overflow: auto; border-top: 1px solid var(--line); background: var(--side); padding: 12px 16px 16px; }
-  .title { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
-  h2 { margin: 0; font: 600 21px/1.2 var(--cond); color: var(--strong); }
+  .detail {
+    flex: none; height: 232px; overflow: auto;
+    border-top: 1px solid var(--line); background: var(--side);
+    padding: 12px 16px 16px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.02);
+  }
+  .title {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding-bottom: 10px; border-bottom: 1px solid var(--line-soft);
+  }
+  h2 { margin: 0; font: 600 20px/1.2 var(--cond); color: var(--strong); }
   .by { font-size: 13.5px; }
-  .nexus { font-size: 13.5px; }
-  .acts { margin-left: auto; display: flex; gap: 8px; align-items: center; align-self: center; }
-  .note { color: var(--amber); font-size: 13px; margin-right: 4px; }
-  .cols { display: flex; gap: 32px; margin-top: 10px; }
+  .nexus { color: var(--link); text-decoration: none; }
+  .nexus:hover { color: var(--strong); text-decoration: none; }
+  .acts { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  .note { color: var(--accent); font-size: 13px; margin-right: 4px; }
+
+  .cols { display: flex; gap: 28px; margin-top: 12px; }
   .col { min-width: 0; flex: 1; }
   .col.main { flex: 1.3; max-width: 62ch; }
-  h3 { margin: 10px 0 3px; font: 500 13.5px var(--cond); color: var(--weak); }
+  .sidecol { padding-left: 24px; border-left: 1px solid var(--line-soft); }
+
+  h3 { margin: 12px 0 4px; font: 600 13px var(--cond); color: var(--weak); letter-spacing: 0.02em; }
   h3:first-child { margin-top: 0; }
-  p { margin: 0 0 6px; }
+  p { margin: 0 0 6px; line-height: 1.5; }
   .steps { color: var(--strong); }
+  .srcmeta { color: var(--text); word-break: break-all; }
   .small { font-size: 12.5px; }
+
   .files, .plain { list-style: none; margin: 0; padding: 0; }
-  .files li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; padding: 2px 0; font-size: 13.5px; }
-  .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .fsize { text-align: right; min-width: 64px; }
-  .plain li { font-size: 13.5px; padding: 1px 0; }
-  .choices { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; font-size: 13.5px; }
+  .files li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; padding: 2px 0; font-size: 13px; align-items: baseline; }
+  .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--strong); }
+  .fsize { text-align: right; min-width: 64px; font-size: 12px; }
+  .plain li { font-size: 12.5px; padding: 1px 0; color: var(--text); }
+  .choices { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0; font-size: 13px; }
   dt { color: var(--weak); }
   dd { margin: 0; color: var(--strong); }
 </style>

@@ -27,8 +27,12 @@ export function setPreview(patch) {
   account = { ...account, ...patch };
 }
 
+let loginTimer = null;
+
 export async function login() {
-  setTimeout(() => {
+  if (loginTimer) clearTimeout(loginTimer);
+  loginTimer = setTimeout(() => {
+    loginTimer = null;
     account = { state: "signedIn", email: "you@example.com", name: "You", welcomed: false };
     emit("account/login/completed", { success: true, outcome: "signedIn", error: null });
     emit("account/updated", {});
@@ -36,7 +40,14 @@ export async function login() {
   return "https://auth.openai.com/api/accounts/authorize";
 }
 
-export async function cancelLogin() {}
+export async function cancelLogin() {
+  if (loginTimer) {
+    clearTimeout(loginTimer);
+    loginTimer = null;
+    emit("account/login/completed", { success: false, outcome: "cancelled", error: null });
+    emit("account/updated", {});
+  }
+}
 
 export async function logout() {
   account = { state: "signedOut", email: null, name: null, welcomed: account.welcomed };
@@ -116,7 +127,7 @@ function play(threadId, turnId, steps, limit) {
         // What the shell sends for subscription_sharing_usage_limit_exceeded.
         const message = "You've reached the usage limit for Pip on your ChatGPT plan. Manage usage in ChatGPT settings.";
         emit("error", { threadId, turnId, error: { message, manageUsage: true }, willRetry: false });
-        emit("turn/completed", { threadId, turnId, turn: { id: turnId, status: "failed", error: { message } } });
+        emit("turn/completed", { threadId, turnId, turn: { id: turnId, status: "failed", error: { message, manageUsage: true } } });
       } else {
         emit("turn/completed", { threadId, turnId, turn: { id: turnId, status: "completed", error: null } });
       }

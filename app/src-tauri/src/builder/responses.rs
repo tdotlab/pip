@@ -290,8 +290,8 @@ impl Failure {
 pub fn stream_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_response(Some(Duration::from_secs(180)))
-        .timeout_recv_body(Some(Duration::from_secs(1800)))
+        .timeout_recv_response(Some(Duration::from_secs(120)))
+        .timeout_recv_body(Some(Duration::from_secs(300)))
         .http_status_as_error(false)
         .user_agent(format!("{}/{} (+https://github.com/tdotlab/pip)", pip_core::APP_NAME, pip_core::APP_VERSION))
         .build()
@@ -321,74 +321,113 @@ pub fn send(
     read_stream(BufReader::new(resp.into_body().into_reader()), on)
 }
 
+const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SUMMARY_INDEX: usize = 64;
+
+fn dispatch_sse_event(
+    raw: &str,
+    items: &mut Vec<Value>,
+    on: &mut dyn FnMut(Ev) -> bool,
+) -> std::result::Result<Option<Vec<Value>>, Failure> {
+    let event: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let s = |k: &str| event[k].as_str().unwrap_or("").to_string();
+    let index = (event["summary_index"].as_u64().unwrap_or(0) as usize).min(MAX_SUMMARY_INDEX);
+    let ev = match event["type"].as_str().unwrap_or("") {
+        "response.output_item.added" => Ev::Added(event["item"].clone()),
+        "response.output_text.delta" => Ev::TextDelta { item: s("item_id"), delta: s("delta") },
+        "response.reasoning_summary_part.added" => Ev::SummaryPart { item: s("item_id"), index },
+        "response.reasoning_summary_text.delta" => Ev::SummaryDelta { item: s("item_id"), index, delta: s("delta") },
+        "response.output_item.done" => {
+            items.push(event["item"].clone());
+            Ev::Done(event["item"].clone())
+        }
+        "response.completed" => {
+            // Some servers only list the output here: forward them through `on` too.
+            if items.is_empty()
+                && let Some(out) = event["response"]["output"].as_array()
+            {
+                for item in out {
+                    if !on(Ev::Added(item.clone())) || !on(Ev::Done(item.clone())) {
+                        return Err(Failure::Stopped);
+                    }
+                    items.push(item.clone());
+                }
+            }
+            return Ok(Some(std::mem::take(items)));
+        }
+        "response.failed" => {
+            let e = &event["response"]["error"];
+            return Err(Failure::Api(ApiError {
+                status: 200,
+                code: e["code"].as_str().unwrap_or("response_failed").to_string(),
+                param: e["param"].as_str().map(str::to_string),
+                message: e["message"].as_str().unwrap_or("").to_string(),
+            }));
+        }
+        "response.incomplete" => {
+            let r = event["response"]["incomplete_details"]["reason"].as_str().unwrap_or("incomplete");
+            return Err(Failure::Incomplete(r.to_string()));
+        }
+        "error" => {
+            let e = if event["error"].is_object() { &event["error"] } else { &event };
+            return Err(Failure::Api(ApiError {
+                status: 200,
+                code: e["code"].as_str().unwrap_or("error").to_string(),
+                param: e["param"].as_str().map(str::to_string),
+                message: e["message"].as_str().unwrap_or("").to_string(),
+            }));
+        }
+        _ => return Ok(None),
+    };
+    if !on(ev) {
+        return Err(Failure::Stopped);
+    }
+    Ok(None)
+}
+
 /// Read server-sent events until `response.completed` or a failure.
-pub fn read_stream(reader: impl BufRead, on: &mut dyn FnMut(Ev) -> bool) -> Result<Vec<Value>, Failure> {
+pub fn read_stream(mut reader: impl BufRead, on: &mut dyn FnMut(Ev) -> bool) -> Result<Vec<Value>, Failure> {
     let mut items = vec![];
     let mut data = String::new();
-    for line in reader.lines() {
-        let line = line.map_err(|e| Failure::Net(e.to_string()))?;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = std::io::Read::take(&mut reader, MAX_SSE_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| Failure::Net(e.to_string()))?;
+        if n == 0 {
+            if !data.is_empty()
+                && let Some(done) = dispatch_sse_event(&std::mem::take(&mut data), &mut items, on)?
+            {
+                return Ok(done);
+            }
+            break;
+        }
+        if buf.len() > MAX_SSE_LINE_BYTES {
+            return Err(Failure::Net("SSE line exceeded maximum size".into()));
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\r', '\n']);
         if let Some(rest) = line.strip_prefix("data:") {
+            let piece = rest.strip_prefix(' ').unwrap_or(rest);
+            if data.len() + piece.len() + 1 > MAX_SSE_EVENT_BYTES {
+                return Err(Failure::Net("SSE event exceeded maximum size".into()));
+            }
             if !data.is_empty() {
                 data.push('\n');
             }
-            data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            data.push_str(piece);
             continue;
         }
         if !line.is_empty() || data.is_empty() {
             continue;
         }
-        let event: Value = match serde_json::from_str(&std::mem::take(&mut data)) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let s = |k: &str| event[k].as_str().unwrap_or("").to_string();
-        let index = event["summary_index"].as_u64().unwrap_or(0) as usize;
-        let ev = match event["type"].as_str().unwrap_or("") {
-            "response.output_item.added" => Ev::Added(event["item"].clone()),
-            "response.output_text.delta" => Ev::TextDelta { item: s("item_id"), delta: s("delta") },
-            "response.reasoning_summary_part.added" => Ev::SummaryPart { item: s("item_id"), index },
-            "response.reasoning_summary_text.delta" => {
-                Ev::SummaryDelta { item: s("item_id"), index, delta: s("delta") }
-            }
-            "response.output_item.done" => {
-                items.push(event["item"].clone());
-                Ev::Done(event["item"].clone())
-            }
-            "response.completed" => {
-                // Some servers only list the output here.
-                if items.is_empty()
-                    && let Some(out) = event["response"]["output"].as_array()
-                {
-                    items.extend(out.iter().cloned());
-                }
-                return Ok(items);
-            }
-            "response.failed" => {
-                let e = &event["response"]["error"];
-                return Err(Failure::Api(ApiError {
-                    status: 200,
-                    code: e["code"].as_str().unwrap_or("response_failed").to_string(),
-                    param: e["param"].as_str().map(str::to_string),
-                    message: e["message"].as_str().unwrap_or("").to_string(),
-                }));
-            }
-            "response.incomplete" => {
-                let r = event["response"]["incomplete_details"]["reason"].as_str().unwrap_or("incomplete");
-                return Err(Failure::Incomplete(r.to_string()));
-            }
-            "error" => {
-                let e = if event["error"].is_object() { &event["error"] } else { &event };
-                return Err(Failure::Api(ApiError {
-                    status: 200,
-                    code: e["code"].as_str().unwrap_or("error").to_string(),
-                    param: e["param"].as_str().map(str::to_string),
-                    message: e["message"].as_str().unwrap_or("").to_string(),
-                }));
-            }
-            _ => continue,
-        };
-        if !on(ev) {
-            return Err(Failure::Stopped);
+        if let Some(done) = dispatch_sse_event(&std::mem::take(&mut data), &mut items, on)? {
+            return Ok(done);
         }
     }
     Err(Failure::Net("the stream ended before the response was complete".into()))
@@ -548,5 +587,18 @@ mod tests {
         ]});
         let m = parse_models(&v);
         assert_eq!(m.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+    }
+
+    #[test]
+    fn handles_trailing_completed_without_blank_line_and_forwards_fallback_output() {
+        let text = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"id\":\"m1\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}";
+        let mut seen = vec![];
+        let items = read_stream(text.as_bytes(), &mut |e| {
+            seen.push(e);
+            true
+        })
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(seen.len(), 2);
     }
 }

@@ -16,7 +16,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -148,14 +148,53 @@ impl Store {
         Store { path: dir.join("chatgpt.bin") }
     }
 
-    /// The saved state, or a fresh one with a new host ID. A file that cannot
-    /// be read (copied from another computer or user) counts as none.
+    /// Acquire a blocking cross-process OS lock protecting `chatgpt.bin`.
+    pub fn lock_file(&self) -> Result<std::fs::File> {
+        let lock_path = self.path.with_extension("lock");
+        if let Some(dir) = lock_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        file.lock().with_context(|| format!("locking {}", lock_path.display()))?;
+        Ok(file)
+    }
+
+    /// Strictly read saved state: returns empty `Saved` ONLY when missing,
+    /// propagating I/O, DPAPI, or JSON errors so callers never wipe accounts.
+    pub fn load_strict(&self) -> Result<Saved> {
+        let data = match std::fs::read(&self.path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Saved::default());
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
+        };
+        let plain = unprotect(&data)?;
+        let s: Saved = serde_json::from_slice(&plain).context("reading Pip's saved ChatGPT sign-in")?;
+        Ok(s)
+    }
+
+    /// Ensure `host_id` exists and is persisted to disk before starting first login.
+    pub fn ensure_host_id(&self, lock: &Mutex<()>) -> Result<Saved> {
+        let _guard = lock.lock().unwrap();
+        let _file_lock = self.lock_file()?;
+        let mut s = self.load_strict()?;
+        if s.host_id.is_empty() {
+            s.host_id = format!("urn:uuid:{}", uuid_v4());
+            self.save(&s)?;
+        }
+        Ok(s)
+    }
+
+    /// The saved state, or a fresh one with a new host ID (non-mutating read for status).
     pub fn load(&self) -> Saved {
-        let saved = std::fs::read(&self.path)
-            .ok()
-            .and_then(|b| unprotect(&b).ok())
-            .and_then(|b| serde_json::from_slice::<Saved>(&b).ok());
-        let mut s = saved.unwrap_or_default();
+        let mut s = self.load_strict().unwrap_or_default();
         if s.host_id.is_empty() {
             s.host_id = format!("urn:uuid:{}", uuid_v4());
         }
@@ -167,23 +206,39 @@ impl Store {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("tmp");
-        write_private(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &self.path).with_context(|| format!("saving {}", self.path.display()))
+        let mut n = 0u64;
+        let tmp = loop {
+            let candidate = self.path.with_extension(format!("tmp.{}-{n}", random_id("save")));
+            if !candidate.exists() {
+                break candidate;
+            }
+            n += 1;
+        };
+        if let Err(e) = write_private(&tmp, &bytes)
+            .and_then(|()| std::fs::rename(&tmp, &self.path).with_context(|| format!("saving {}", self.path.display())))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
 #[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
     f.write_all(bytes)?;
+    f.sync_all()?;
     Ok(())
 }
 
 #[cfg(not(unix))]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    Ok(std::fs::write(path, bytes)?)
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -396,6 +451,10 @@ struct Claims {
     #[serde(default)]
     nonce: Option<String>,
     #[serde(default)]
+    azp: Option<String>,
+    #[serde(default)]
+    aud: serde_json::Value,
+    #[serde(default)]
     email: Option<String>,
     #[serde(default)]
     name: Option<String>,
@@ -408,8 +467,18 @@ pub struct Identity {
 }
 
 /// Check the ID token's signature against the issuer's keys, its issuer,
-/// audience (the issued client ID), expiry and nonce.
+/// audience (the issued client ID), expiry, nbf, azp (when multi-aud) and nonce.
 pub fn verify_id_token(token: &str, jwks: &JwkSet, ep: &Endpoints, client_id: &str, nonce: &str) -> Result<Identity> {
+    verify_id_token_impl(token, jwks, ep, client_id, Some(nonce))
+}
+
+fn verify_id_token_impl(
+    token: &str,
+    jwks: &JwkSet,
+    ep: &Endpoints,
+    client_id: &str,
+    expected_nonce: Option<&str>,
+) -> Result<Identity> {
     let header = jsonwebtoken::decode_header(token).context("reading the ID token")?;
     let jwk = match header.kid.as_deref() {
         Some(kid) => jwks.find(kid),
@@ -420,10 +489,19 @@ pub fn verify_id_token(token: &str, jwks: &JwkSet, ep: &Endpoints, client_id: &s
     let key = DecodingKey::from_jwk(jwk).context("reading OpenAI's signing key")?;
     let mut v = Validation::new(*ep.algorithms.first().unwrap_or(&Algorithm::RS256));
     v.algorithms = ep.algorithms.clone();
+    v.validate_nbf = true;
     v.set_issuer(&[&ep.issuer]);
     v.set_audience(&[client_id]);
     let data = jsonwebtoken::decode::<Claims>(token, &key, &v).context("checking the ID token")?;
-    if data.claims.nonce.as_deref() != Some(nonce) {
+    if let Some(arr) = data.claims.aud.as_array()
+        && arr.len() > 1
+        && data.claims.azp.as_deref() != Some(client_id)
+    {
+        bail!("the ID token was authorized for a different client (azp mismatch)");
+    }
+    if let Some(nonce) = expected_nonce
+        && data.claims.nonce.as_deref() != Some(nonce)
+    {
         bail!("the ID token is not from this sign-in (nonce mismatch)");
     }
     Ok(Identity { subject: data.claims.sub, email: data.claims.email, name: data.claims.name })
@@ -503,24 +581,46 @@ pub enum Outcome {
     Cancelled,
 }
 
+pub fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
 fn respond(mut s: &TcpStream, status: &str, title: &str, text: &str) {
+    let safe_title = html_escape(title);
     let body = format!(
-        "<!doctype html><meta charset=utf-8><title>{title}</title>\
-<body style=\"font:16px system-ui;background:#1d1b19;color:#e8e2d8;display:grid;place-items:center;height:90vh\">\
-<div><h1 style=\"font-size:20px\">{title}</h1><p>{text}</p></div>"
+        "<!doctype html><meta charset=utf-8><title>{safe_title}</title>\
+<body style=\"font:16px system-ui;background:#121212;color:#ececec;display:grid;place-items:center;height:90vh\">\
+<div><h1 style=\"font-size:20px\">{safe_title}</h1><p>{text}</p></div>"
     );
     let _ = write!(
         s,
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nPragma: no-cache\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
 }
 
-/// The request target of one HTTP request (`/auth/callback?code=...`).
+const MAX_REQUEST_LINE_BYTES: u64 = 8192;
+const MAX_HEADER_BYTES: usize = 16384;
+
+/// The request target of one HTTP request (`/auth/callback?code=...`), capped to prevent memory DoS.
 fn read_target(s: &TcpStream) -> Option<String> {
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let mut reader = BufReader::new(s);
     let mut line = String::new();
-    BufReader::new(s).read_line(&mut line).ok()?;
+    let n = (&mut reader).take(MAX_REQUEST_LINE_BYTES + 1).read_line(&mut line).ok()?;
+    if n == 0 || n as u64 > MAX_REQUEST_LINE_BYTES || !line.ends_with('\n') {
+        return None;
+    }
+    // Drain request headers cleanly before responding so Winsock does not RST.
+    let mut header_bytes = 0usize;
+    loop {
+        let mut hdr = String::new();
+        let hn = (&mut reader).take(4096).read_line(&mut hdr).ok()?;
+        header_bytes += hn;
+        if hn == 0 || hdr == "\r\n" || hdr == "\n" || header_bytes > MAX_HEADER_BYTES {
+            break;
+        }
+    }
     let mut parts = line.split_whitespace();
     (parts.next()? == "GET").then_some(())?;
     parts.next().map(str::to_string)
@@ -553,7 +653,10 @@ pub fn finish(
             Err(e) => return Err(e.into()),
         };
         stream.set_nonblocking(false)?;
-        let Some(target) = read_target(&stream) else { continue };
+        let Some(target) = read_target(&stream) else {
+            respond(&stream, "400 Bad Request", "Invalid request", "Go back to Pip and try again.");
+            continue;
+        };
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         if path != CALLBACK_PATH {
             respond(&stream, "404 Not Found", "Not found", "");
@@ -565,7 +668,7 @@ pub fn finish(
             respond(&stream, "400 Bad Request", "Not this sign-in", "Go back to Pip and try again.");
             continue;
         }
-        let result = complete(&attempt, &q, ep, store, lock);
+        let result = complete(&attempt, &q, ep, store, lock, cancel);
         match &result {
             Ok(Outcome::SignedIn) => {
                 respond(&stream, "200 OK", "Signed in to Pip", "You can close this tab and go back to Pip.")
@@ -579,14 +682,26 @@ pub fn finish(
                 "ChatGPT plan use was not allowed",
                 "You are signed in, but Pip may not use your ChatGPT plan. Go back to Pip to try again.",
             ),
-            Ok(Outcome::Cancelled) => {}
-            Err(e) => respond(&stream, "200 OK", "Sign-in failed", &format!("{e:#}").replace('<', "&lt;")),
+            Ok(Outcome::Cancelled) => {
+                respond(&stream, "200 OK", "Sign-in cancelled", "This sign-in was cancelled in Pip.")
+            }
+            Err(e) => respond(&stream, "200 OK", "Sign-in failed", &html_escape(&format!("{e:#}"))),
         }
         return result;
     }
 }
 
-fn complete(a: &Attempt, q: &[(String, String)], ep: &Endpoints, store: &Store, lock: &Mutex<()>) -> Result<Outcome> {
+fn complete(
+    a: &Attempt,
+    q: &[(String, String)],
+    ep: &Endpoints,
+    store: &Store,
+    lock: &Mutex<()>,
+    cancel: &AtomicBool,
+) -> Result<Outcome> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Outcome::Cancelled);
+    }
     if let Some(err) = get(q, "error") {
         if err == "access_denied" {
             return Ok(Outcome::Declined);
@@ -618,8 +733,18 @@ fn complete(a: &Attempt, q: &[(String, String)], ep: &Endpoints, store: &Store, 
     let jwks = fetch_jwks(&agent, ep)?;
     let who = verify_id_token(&id_token, &jwks, ep, &client_id, &a.nonce)?;
 
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Outcome::Cancelled);
+    }
     let _guard = lock.lock().unwrap();
-    let mut saved = store.load();
+    let _file_lock = store.lock_file()?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Outcome::Cancelled);
+    }
+    let mut saved = store.load_strict()?;
+    if saved.host_id.is_empty() {
+        saved.host_id = format!("urn:uuid:{}", uuid_v4());
+    }
     if let Some(old) = saved.accounts.iter().find(|x| x.client_id == client_id)
         && !old.subject.is_empty()
         && old.subject != who.subject
@@ -678,36 +803,49 @@ impl std::error::Error for NotReady {}
 /// refresh token is saved every time.
 pub fn access_token(ep: &Endpoints, store: &Store, lock: &Mutex<()>, force: bool) -> Result<String> {
     let _guard = lock.lock().unwrap();
-    let mut saved = store.load();
+    let _file_lock = store.lock_file()?;
+    let mut saved = store.load_strict()?;
     let account = saved.active_mut().ok_or(NotReady::SignedOut)?;
-    let tokens = account.tokens.as_ref().ok_or(NotReady::SignedOut)?;
+    let tokens = account.tokens.as_ref().ok_or(NotReady::Expired)?;
     if !tokens.plan_enabled() {
         return Err(NotReady::NoPlan.into());
     }
     if !force && tokens.expires_at > now() + REFRESH_MARGIN {
         return Ok(tokens.access_token.clone());
     }
+    let client_id = account.client_id.clone();
+    let expected_subject = account.subject.clone();
     let form = [
         ("grant_type", "refresh_token"),
-        ("client_id", account.client_id.as_str()),
+        ("client_id", client_id.as_str()),
         ("refresh_token", tokens.refresh_token.as_str()),
         ("resource", RESOURCE),
     ];
-    match post_form(&agent(), &ep.token, &form)? {
+    let http = agent();
+    match post_form(&http, &ep.token, &form)? {
         Ok(body) => {
             let t: TokenResponse = serde_json::from_str(&body).context("reading the refreshed token")?;
+            if let Some(ref id_tok) = t.id_token
+                && let Ok(jwks) = fetch_jwks(&http, ep)
+                && let Ok(who) = verify_id_token_impl(id_tok, &jwks, ep, &client_id, None)
+                && (expected_subject.is_empty() || who.subject == expected_subject)
+            {
+                account.hint = Some(id_tok.clone());
+            }
             let old = account.tokens.take().unwrap_or_default();
             let scopes = t.scope.map(|s| s.split_whitespace().map(str::to_string).collect()).unwrap_or(old.scopes);
-            if let Some(id) = t.id_token {
-                account.hint = Some(id);
-            }
-            account.tokens = Some(Tokens {
+            let new_tokens = Tokens {
                 access_token: t.access_token.clone(),
                 refresh_token: t.refresh_token.unwrap_or(old.refresh_token),
                 scopes,
                 expires_at: now() + t.expires_in.unwrap_or(3600),
-            });
+            };
+            let plan_ok = new_tokens.plan_enabled();
+            account.tokens = Some(new_tokens);
             store.save(&saved)?;
+            if !plan_ok {
+                return Err(NotReady::NoPlan.into());
+            }
             Ok(t.access_token)
         }
         Err(e) if terminal_refresh_error(&e.code) => {
@@ -725,7 +863,8 @@ pub fn access_token(ep: &Endpoints, store: &Store, lock: &Mutex<()>, force: bool
 /// whether OpenAI confirmed the revocation.
 pub fn sign_out(ep: &Endpoints, store: &Store, lock: &Mutex<()>) -> Result<bool> {
     let _guard = lock.lock().unwrap();
-    let mut saved = store.load();
+    let _file_lock = store.lock_file()?;
+    let mut saved = store.load_strict()?;
     let Some(account) = saved.active_mut() else { return Ok(true) };
     let confirmed = match account.tokens.as_ref().filter(|t| !t.refresh_token.is_empty()) {
         Some(t) => revoke(ep, &account.client_id, &t.refresh_token),
@@ -738,6 +877,10 @@ pub fn sign_out(ep: &Endpoints, store: &Store, lock: &Mutex<()>) -> Result<bool>
     Ok(confirmed)
 }
 
+fn allowed_revocation_endpoint(ep: &Endpoints, url: &str) -> bool {
+    url.starts_with("https://") || (ep.issuer.starts_with("http://127.0.0.1:") && url.starts_with(&ep.issuer))
+}
+
 fn revoke(ep: &Endpoints, client_id: &str, refresh_token: &str) -> bool {
     let agent = agent();
     let endpoint = agent
@@ -745,7 +888,8 @@ fn revoke(ep: &Endpoints, client_id: &str, refresh_token: &str) -> bool {
         .call()
         .ok()
         .and_then(|mut r| r.body_mut().read_json::<serde_json::Value>().ok())
-        .and_then(|v| v["revocation_endpoint"].as_str().map(str::to_string));
+        .and_then(|v| v["revocation_endpoint"].as_str().map(str::to_string))
+        .filter(|url| allowed_revocation_endpoint(ep, url));
     let Some(endpoint) = endpoint else { return false };
     let form = [("token", refresh_token), ("token_type_hint", "refresh_token"), ("client_id", client_id)];
     for wait in [0, 1, 3] {
@@ -986,5 +1130,19 @@ mod tests {
         assert!(store.load().active().is_none());
         assert_eq!(store.load().accounts.len(), 1);
         assert!(seen.lock().unwrap().iter().any(|l| l.starts_with("/revoke token=r1")));
+    }
+
+    #[test]
+    fn corrupt_store_fails_load_strict_and_host_id_persists_before_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let lock = Mutex::new(());
+        let s = store.ensure_host_id(&lock).unwrap();
+        assert!(!s.host_id.is_empty());
+        assert_eq!(store.load_strict().unwrap().host_id, s.host_id);
+
+        std::fs::write(dir.path().join("chatgpt.bin"), b"corrupt-bytes").unwrap();
+        assert!(store.load_strict().is_err());
+        assert_eq!(html_escape("<script>'\"&"), "&lt;script&gt;&#39;&quot;&amp;");
     }
 }

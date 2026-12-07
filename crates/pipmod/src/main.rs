@@ -74,6 +74,12 @@ enum Cmd {
         /// (the old ones go to the backup).
         #[arg(long)]
         force: bool,
+        /// Proceed even while MO2 or New Vegas is running.
+        #[arg(long)]
+        ignore_running: bool,
+        /// Replace existing mod folders Pip did not create.
+        #[arg(long)]
+        replace_foreign: bool,
     },
     /// Show the FOMOD installer inside an archive: steps, groups, options.
     Fomod {
@@ -97,6 +103,10 @@ enum Cmd {
         profile: Option<String>,
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        ignore_running: bool,
+        #[arg(long)]
+        replace_foreign: bool,
     },
     /// Check an instance: plugin masters, load order, xNVSE.
     Check {
@@ -115,6 +125,9 @@ enum Cmd {
         /// Run while MO2 or the game is open.
         #[arg(long)]
         force: bool,
+        /// Proceed even while MO2 or New Vegas is running.
+        #[arg(long)]
+        ignore_running: bool,
     },
 }
 
@@ -222,6 +235,9 @@ fn check_text(c: &pip_core::plugins::CheckReport) -> String {
     for (p, m) in &c.misordered {
         s += &format!("  ORDER: {p} loads before its master {m}\n");
     }
+    for (p, m) in &c.master_after_plugin {
+        s += &format!("  ORDER: {m} is a master file and must load before {p}\n");
+    }
     for (p, why) in &c.unreadable {
         s += &format!("  UNREADABLE: {p}: {why}\n");
     }
@@ -241,10 +257,6 @@ fn parse_choices(raw: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
         m.entry(k.trim().to_string()).or_default().push(v.trim().to_string());
     }
     Ok(m)
-}
-
-fn temp_dir(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("pip-{tag}-{}-{}", std::process::id(), pip_core::paths::timestamp()))
 }
 
 fn run(cli: Cli) -> Result<i32> {
@@ -267,7 +279,12 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Auth { cmd: AuthCmd::Set { key } } => {
             let key = match key {
-                Some(k) => k,
+                Some(k) => {
+                    eprintln!(
+                        "warning: passing a Nexus API key on the command line leaks it into shell history; prefer `pipmod auth set` with stdin"
+                    );
+                    k
+                }
                 None => {
                     eprintln!(
                         "Paste the Nexus API key (from https://www.nexusmods.com/settings/api-keys), then Enter:"
@@ -368,11 +385,20 @@ fn run(cli: Cli) -> Result<i32> {
             })?;
         }
         Cmd::Plan { recipe } => {
-            let n = Nexus::from_config()?;
-            let (l, warnings) = lock::plan(&recipe, &n)?;
+            let parsed = Recipe::load(&recipe)?;
+            let needs_nexus = parsed.mods.iter().any(|m| m.nexus.is_some());
+            let (l, warnings, limits) = if needs_nexus {
+                let n = Nexus::from_config()?;
+                let (l, warnings) = lock::plan(&recipe, &n)?;
+                (l, warnings, Some(n.limits()))
+            } else {
+                let n = Nexus::new("");
+                let (l, warnings) = lock::plan(&recipe, &n)?;
+                (l, warnings, None)
+            };
             let lp = lock::lock_path(&recipe);
             l.save(&lp)?;
-            let v = serde_json::json!({ "lock": lp, "warnings": warnings, "plan": l, "nexus_limits": n.limits() });
+            let v = serde_json::json!({ "lock": lp, "warnings": warnings, "plan": l, "nexus_limits": limits });
             out(json, &v, || {
                 let mut s = format!("Plan for {} written to {}\n\n", l.pack, lp.display());
                 for m in &l.mods {
@@ -407,12 +433,25 @@ fn run(cli: Cli) -> Result<i32> {
                 s
             })?;
         }
-        Cmd::Apply { path, instance, profile, dry_run, force } => {
+        Cmd::Apply { path, instance, profile, dry_run, force, ignore_running, replace_foreign } => {
             let l = load_lock(&path)?;
             let inst = Instance::find(instance.as_deref())?;
-            let opts = Options { profile, dry_run, force, partial: false };
-            let needs_nexus = l.mods.iter().any(|m| m.files.iter().any(|f| f.file_id.is_some()));
-            let report = if needs_nexus && !dry_run {
+            let opts = Options { profile, dry_run, force, ignore_running, replace_foreign, partial: false };
+            let state = apply::State::load(&inst).unwrap_or_default();
+            let needs_nexus = !dry_run
+                && l.mods.iter().any(|m| {
+                    if !m.enabled || m.target == pip_core::recipe::Target::Manual {
+                        return false;
+                    }
+                    let fp = m.fingerprint();
+                    let up_to_date = state.mods.get(&m.name.to_lowercase()).is_some_and(|r| r.fingerprint == fp)
+                        && (m.target == pip_core::recipe::Target::GameRoot || inst.mods_dir.join(&m.name).is_dir());
+                    if up_to_date {
+                        return false;
+                    }
+                    m.files.iter().any(|f| f.file_id.is_some() && !apply::archive_cached(m, f, &inst))
+                });
+            let report = if needs_nexus {
                 let n = Nexus::from_config()?;
                 apply::apply(&l, &inst, &n, &opts, &|m| eprintln!("{m}"))?
             } else {
@@ -424,28 +463,58 @@ fn run(cli: Cli) -> Result<i32> {
             }
         }
         Cmd::Fomod { archive, subdir } => {
-            let dir = temp_dir("fomod");
-            let result = (|| -> Result<()> {
-                pip_core::archive::extract(&archive, &dir)?;
-                match layout::detect(&dir, subdir.as_deref())?.0 {
-                    layout::Layout::Fomod { config, .. } => {
-                        let m = fomod::load(&config)?;
-                        out(json, &m, || fomod_text(&m))
-                    }
-                    layout::Layout::Data { .. } => out(json, &serde_json::json!({ "fomod": false }), || {
-                        "No FOMOD installer; it installs as a plain mod.\n".into()
-                    }),
+            use pip_core::archive::FomodProbe;
+            match pip_core::archive::read_fomod_config(&archive, subdir.as_deref())? {
+                FomodProbe::Xml(bytes) => {
+                    let m = fomod::parse(&bytes)?;
+                    out(json, &m, || fomod_text(&m))?;
                 }
-            })();
-            std::fs::remove_dir_all(&dir).ok();
-            result?;
+                FomodProbe::Plain => out(json, &serde_json::json!({ "fomod": false }), || {
+                    "No FOMOD installer; it installs as a plain mod.\n".into()
+                })?,
+                FomodProbe::ScriptInstaller(script) => {
+                    bail!("this archive uses a C# script installer ({script}), which pipmod cannot run");
+                }
+                FomodProbe::NeedsFullExtract => {
+                    let mut n = 0u64;
+                    let dir = loop {
+                        let candidate = std::env::temp_dir().join(format!(
+                            "pip-fomod-{}-{}-{n}",
+                            std::process::id(),
+                            pip_core::paths::timestamp()
+                        ));
+                        match std::fs::create_dir(&candidate) {
+                            Ok(()) => break candidate,
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                            Err(e) => return Err(e.into()),
+                        }
+                    };
+                    let result = (|| -> Result<()> {
+                        pip_core::archive::extract(&archive, &dir)?;
+                        match layout::detect(&dir, subdir.as_deref())?.0 {
+                            layout::Layout::Fomod { config, .. } => {
+                                let m = fomod::load(&config)?;
+                                out(json, &m, || fomod_text(&m))
+                            }
+                            layout::Layout::Data { .. } => out(json, &serde_json::json!({ "fomod": false }), || {
+                                "No FOMOD installer; it installs as a plain mod.\n".into()
+                            }),
+                        }
+                    })();
+                    pip_core::paths::remove_dir_all_force(&dir).ok();
+                    result?;
+                }
+            }
         }
-        Cmd::Install { archive, name, choices, subdir, instance, profile, force } => {
+        Cmd::Install { archive, name, choices, subdir, instance, profile, force, ignore_running, replace_foreign } => {
             let l = apply::single_archive_lock(&archive, &name, parse_choices(&choices)?, subdir)?;
             let inst = Instance::find(instance.as_deref())?;
-            let opts = Options { profile, dry_run: false, force, partial: true };
+            let opts = Options { profile, dry_run: false, force, ignore_running, replace_foreign, partial: true };
             let report = apply::apply(&l, &inst, &Nexus::new(""), &opts, &|m| eprintln!("{m}"))?;
             out(json, &report, || print_report(&report))?;
+            if report.check.as_ref().is_some_and(|c| !c.is_clean()) {
+                return Ok(2);
+            }
         }
         Cmd::Check { instance, profile } => {
             let inst = Instance::find(instance.as_deref())?;
@@ -462,9 +531,9 @@ fn run(cli: Cli) -> Result<i32> {
                 return Ok(2);
             }
         }
-        Cmd::Sort { instance, profile, force } => {
+        Cmd::Sort { instance, profile, force, ignore_running } => {
             let inst = Instance::find(instance.as_deref())?;
-            let opts = Options { profile, force, ..Default::default() };
+            let opts = Options { profile, force, ignore_running, ..Default::default() };
             let report = apply::fix_order(&inst, &opts)?;
             out(json, &report, || print_report(&report))?;
             if report.check.as_ref().is_some_and(|c| !c.is_clean()) {
@@ -502,7 +571,19 @@ fn fomod_text(m: &fomod::Module) -> String {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            let exit =
+                if matches!(e.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) {
+                    0
+                } else {
+                    1
+                };
+            let _ = e.print();
+            std::process::exit(exit);
+        }
+    };
     let json = cli.json;
     match run(cli) {
         Ok(code) => std::process::exit(code),

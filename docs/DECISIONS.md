@@ -154,3 +154,35 @@ subsequent corruption, not an initially malicious or changed remote response.
 Local archives instead record a SHA-256 in their lock; changing one requires a
 new plan. Replaced managed folders are retained outside MO2's mod list so a
 failed swap or later discovery of user-added files remains recoverable.
+
+**Server-resolved folder opening (`open_folder`).** The desktop shell exposes a
+closed enum (`downloads`, `mods`, `pack`) resolved on the Rust side from saved
+`Settings` and verified `.is_dir()`, replacing an arbitrary `open_path` IPC, and
+restricts Tauri capabilities to `core:default`.
+
+**`https://`-only `url` sources and explicit Proposal diffs.** `Recipe::validate()`
+and `nexus::download()` require `https://`, disallow userinfo and literal
+loopback/private/link-local IPs across up to 5 redirects, and surface exact
+before/after `source`, `target`, and `subdir` values (plus `archive` and
+`subdir` on added mods) in `Proposal` diffs so reviewers can spot unexpected
+external URLs or `game-root` targets.
+
+**Consistent `enabled = false` semantics.** Disabled entries across `data`,
+`game-root`, and `manual` targets are skipped cleanly during `plan` and `apply`
+without requiring archive downloads, while already-installed MO2 entries are
+disabled in `modlist.txt`.
+
+**Granular override flags.** `pipmod apply` and `pipmod install` separate
+`--ignore-running` (proceed when process checks detect MO2/game running or
+unavailable `tasklist.exe`) and `--replace-foreign` (replace unmanaged folders),
+with `--force` implying both.
+
+**Targeted FOMOD probing (`read_fomod_config`).** Inspecting FOMOD options in
+`pipmod fomod` and Builder's `installer_options` reads `ModuleConfig.xml`
+in-memory for `.zip` archives and via streamed `7z e -so` (with a bounded temp
+fallback) for `.7z`/`.rar`, avoiding full-archive extraction on untrusted files.
+
+**Single asyncify ONNX WASM bundle for Whisper.** Local Whisper transcription
+ships only `ort-wasm-simd-threaded.asyncify` (referenced via static Vite `?url`
+import plus its `.mjs` glue in `dist/ort/`), trimming unused JSEP/basic variants
+and duplicate `.wasm` copies from the desktop bundle.

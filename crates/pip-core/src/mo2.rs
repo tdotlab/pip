@@ -25,33 +25,67 @@ pub struct Ini {
 
 pub fn qt_value(raw: &str) -> String {
     let mut v = raw.trim();
-    if let Some(inner) = v.strip_prefix("@ByteArray(").and_then(|s| s.strip_suffix(')')) {
-        v = inner;
-    }
-    let quoted = v.len() >= 2 && v.starts_with('"') && v.ends_with('"');
+    let mut quoted = v.len() >= 2 && v.starts_with('"') && v.ends_with('"');
     if quoted {
         v = &v[1..v.len() - 1];
     }
-    let mut out = String::with_capacity(v.len());
-    let mut chars = v.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
+    let mut byte_array = false;
+    if let Some(inner) = v.strip_prefix("@ByteArray(").and_then(|s| s.strip_suffix(')')) {
+        v = inner;
+        byte_array = true;
+        if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+            v = &v[1..v.len() - 1];
+            quoted = true;
         }
     }
-    out
+    let escaped = quoted || byte_array;
+    let mut out = Vec::with_capacity(v.len());
+    let b = v.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            match b[i + 1] {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                    continue;
+                }
+                b'"' if escaped => {
+                    out.push(b'"');
+                    i += 2;
+                    continue;
+                }
+                b'n' if escaped => {
+                    out.push(b'\n');
+                    i += 2;
+                    continue;
+                }
+                b't' if escaped => {
+                    out.push(b'\t');
+                    i += 2;
+                    continue;
+                }
+                b'r' if escaped => {
+                    out.push(b'\r');
+                    i += 2;
+                    continue;
+                }
+                b'x' if escaped && i + 3 < b.len() => {
+                    if let Ok(hex_str) = std::str::from_utf8(&b[i + 2..i + 4])
+                        && let Ok(val) = u8::from_str_radix(hex_str, 16)
+                    {
+                        out.push(val);
+                        i += 4;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl Ini {
@@ -107,10 +141,19 @@ impl Instance {
     /// Open an instance from its folder or its `ModOrganizer.ini`.
     pub fn open(path: &Path) -> Result<Instance> {
         let ini_path = if path.is_dir() { path.join("ModOrganizer.ini") } else { path.to_path_buf() };
+        let abs_ini = if ini_path.is_absolute() {
+            ini_path
+        } else {
+            std::env::current_dir().map(|cwd| cwd.join(&ini_path)).unwrap_or(ini_path)
+        };
         let text =
-            fs::read_to_string(&ini_path).with_context(|| format!("no ModOrganizer.ini at {}", ini_path.display()))?;
+            fs::read_to_string(&abs_ini).with_context(|| format!("no ModOrganizer.ini at {}", abs_ini.display()))?;
         let ini = Ini::parse(&text);
-        let inst_dir = ini_path.parent().unwrap().to_path_buf();
+        let inst_dir = abs_ini
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
         let base_dir = ini
             .get("Settings", "base_directory")
             .filter(|s| !s.is_empty())
@@ -135,7 +178,7 @@ impl Instance {
             profiles_dir: dir("profiles_directory", "profiles"),
             overwrite_dir: dir("overwrite_directory", "overwrite"),
             base_dir,
-            ini_path,
+            ini_path: abs_ini,
         })
     }
 
@@ -193,6 +236,7 @@ impl Instance {
 
     pub fn profile(&self, name: Option<&str>) -> Result<Profile> {
         let name = name.map(String::from).or_else(|| self.selected_profile.clone()).unwrap_or_else(|| "Default".into());
+        crate::paths::check_single_name(&name, "profile name")?;
         let dir = self.profiles_dir.join(&name);
         if !dir.is_dir() {
             bail!("profile \"{name}\" not found in {}", self.profiles_dir.display());
@@ -206,8 +250,21 @@ impl Instance {
     }
 }
 
+/// Resolve a Windows System32 executable path without searching CWD first.
+pub fn system32_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
 /// A command that opens no console window when called from a GUI program.
 pub fn quiet_command(program: &str) -> std::process::Command {
+    quiet_command_path(Path::new(program))
+}
+
+pub fn quiet_command_path(program: &Path) -> std::process::Command {
     #[allow(unused_mut)]
     let mut c = std::process::Command::new(program);
     #[cfg(windows)]
@@ -222,27 +279,42 @@ pub fn quiet_command(program: &str) -> std::process::Command {
 /// True when ModOrganizer.exe is running. MO2 rewrites profile files on
 /// exit, so writing them while it runs loses the changes.
 pub fn mo2_running() -> bool {
-    running("ModOrganizer.exe")
+    running("ModOrganizer.exe").unwrap_or(false)
 }
 
 /// True when New Vegas (or TTW) is running, with or without MO2. It holds its
 /// plugins open, so neither their dates nor the files can be changed safely.
 pub fn game_running() -> bool {
-    running("FalloutNV.exe")
+    running("FalloutNV.exe").unwrap_or(false)
 }
 
-fn running(image: &str) -> bool {
+fn running(image: &str) -> Result<bool> {
     if !cfg!(windows) {
-        return false;
+        return Ok(false);
     }
-    quiet_command("tasklist")
+    let out = quiet_command_path(&system32_exe("tasklist.exe"))
         .args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains(&image.to_ascii_lowercase()))
-        .unwrap_or(false)
+        .with_context(|| format!("checking whether {image} is running via tasklist.exe"))?;
+    if !out.status.success() {
+        bail!("tasklist.exe failed while checking {image} ({})", out.status);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_ascii_lowercase().contains(&image.to_ascii_lowercase()))
 }
 
 /// Why the profile and plugins must not be written right now, if anything.
+/// Fails closed if process enumeration itself fails.
+pub fn check_busy() -> Result<Option<&'static str>> {
+    if running("ModOrganizer.exe")? {
+        Ok(Some("Mod Organizer 2 is running; close it first (it rewrites profile files on exit)"))
+    } else if running("FalloutNV.exe")? {
+        Ok(Some("Fallout: New Vegas is running; close it first"))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Convenience wrapper for UI display; use `check_busy` before writing.
 pub fn busy() -> Option<&'static str> {
     if mo2_running() {
         Some("Mod Organizer 2 is running; close it first (it rewrites profile files on exit)")
@@ -269,7 +341,7 @@ pub struct ModlistEntry {
 pub fn parse_modlist(text: &str) -> Vec<ModlistEntry> {
     text.lines()
         .filter_map(|l| {
-            let l = l.trim_end_matches('\r');
+            let l = l.trim_start_matches('\u{feff}').trim_end_matches('\r');
             let (state, name) = match l.chars().next()? {
                 '+' => (ModState::Enabled, &l[1..]),
                 '-' => (ModState::Disabled, &l[1..]),
@@ -359,7 +431,12 @@ impl Profile {
     }
 
     pub fn modlist(&self) -> Result<Vec<ModlistEntry>> {
-        Ok(parse_modlist(&fs::read_to_string(self.modlist_path()).unwrap_or_default()))
+        let p = self.modlist_path();
+        match fs::read_to_string(&p) {
+            Ok(t) => Ok(parse_modlist(&t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+        }
     }
 
     /// Active plugins (legacy format: no asterisks).
@@ -403,13 +480,40 @@ impl Profile {
 }
 
 pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    let tmp = path.with_extension("pip-tmp");
-    fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    use std::io::Write;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let stem = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let mut n = 0u64;
+    let (tmp, mut file) = loop {
+        let candidate = parent.join(format!(".{stem}.{}-{n}.pip-tmp", crate::paths::timestamp()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", candidate.display())),
+        }
+    };
+    let res = file
+        .write_all(text.as_bytes())
+        .and_then(|_| file.sync_all())
+        .with_context(|| format!("writing {}", tmp.display()));
+    drop(file);
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display())) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn ini_clean(v: &str) -> String {
+    v.replace(['\r', '\n'], " ")
 }
 
 fn ini_escape(v: &str) -> String {
-    v.replace('\\', "\\\\").replace('"', "\\\"")
+    ini_clean(v).replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// `meta.ini` inside a mod folder, so MO2 shows the Nexus link, version
@@ -426,14 +530,14 @@ pub fn write_mod_meta(
     s.push_str(&format!("gameName={}\r\n", crate::MO2_GAME_SHORT_NAME));
     s.push_str(&format!("modid={}\r\n", nexus.unwrap_or(0)));
     if let Some(v) = version {
-        s.push_str(&format!("version={}\r\n", v));
+        s.push_str(&format!("version={}\r\n", ini_clean(v)));
     }
     if let Some(f) = installation_file {
         s.push_str(&format!("installationFile=\"{}\"\r\n", ini_escape(f)));
     }
     s.push_str(&format!("repository={}\r\n", if nexus.is_some() { "Nexus" } else { "" }));
     if let Some(c) = comment {
-        s.push_str(&format!("comments=\"{}\"\r\n", ini_escape(&c.replace(['\r', '\n'], " "))));
+        s.push_str(&format!("comments=\"{}\"\r\n", ini_escape(c)));
     }
     if !files.is_empty() {
         s.push_str("\r\n[installedFiles]\r\n");
@@ -459,7 +563,7 @@ pub fn write_download_meta(
     s.push_str(&format!("modID={mod_id}\r\nfileID={file_id}\r\n"));
     s.push_str(&format!("name=\"{}\"\r\nmodName=\"{}\"\r\n", ini_escape(name), ini_escape(mod_name)));
     if let Some(v) = version {
-        s.push_str(&format!("version={v}\r\n"));
+        s.push_str(&format!("version={}\r\n", ini_clean(v)));
     }
     s.push_str("repository=Nexus\r\ninstalled=true\r\nuninstalled=false\r\n");
     let mut meta = archive.as_os_str().to_owned();
@@ -479,6 +583,29 @@ mod tests {
         assert_eq!(ini.get("general", "GAMEPATH"), Some("C:\\Games\\Fallout New Vegas"));
         assert_eq!(ini.get("General", "selected_profile"), Some("Default"));
         assert_eq!(qt_value("\"a \\\"b\\\"\""), "a \"b\"");
+        assert_eq!(qt_value("\"@ByteArray(Default, modded)\""), "Default, modded");
+        assert_eq!(qt_value("@ByteArray(C:\\\\Users\\\\Jos\\xc3\\xa9\\\\Mods)"), "C:\\Users\\José\\Mods");
+        assert_eq!(qt_value("D:\\temp\\new_mods"), "D:\\temp\\new_mods");
+    }
+
+    #[test]
+    fn rejects_unsafe_profile_names_and_handles_bom_modlist() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("profiles/Default")).unwrap();
+        fs::write(t.path().join("ModOrganizer.ini"), "[General]\ngameName=New Vegas\n").unwrap();
+        let inst = Instance::open(t.path()).unwrap();
+        assert!(inst.profile(Some("../escape")).is_err());
+        assert!(inst.profile(Some("CON")).is_err());
+        let p = inst.profile(Some("Default")).unwrap();
+        fs::write(p.modlist_path(), "\u{feff}+FirstMod\r\n-SecondMod\r\n").unwrap();
+        let list = p.modlist().unwrap();
+        assert_eq!(
+            list,
+            vec![
+                ModlistEntry { state: ModState::Enabled, name: "FirstMod".into() },
+                ModlistEntry { state: ModState::Disabled, name: "SecondMod".into() },
+            ]
+        );
     }
 
     #[test]

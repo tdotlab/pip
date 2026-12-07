@@ -34,6 +34,18 @@ pub const BASE_MASTERS: &[&str] = &[
     "CaravanPack.esm",
 ];
 
+/// Tale of Two Wastelands base masters that follow the New Vegas base masters when present.
+pub const TTW_BASE_MASTERS: &[&str] = &[
+    "Fallout3.esm",
+    "Anchorage.esm",
+    "ThePitt.esm",
+    "BrokenSteel.esm",
+    "PointLookout.esm",
+    "Zeta.esm",
+    "TaleOfTwoWastelands.esm",
+    "YUPTTW.esm",
+];
+
 /// Above this many active plugins, warn (the engine's practical limit with
 /// open file handles is lower than 255; Mod Limit Fix raises it).
 pub const SOFT_LIMIT: usize = 139;
@@ -105,7 +117,12 @@ pub fn set_modified(path: &Path, to: SystemTime) -> std::io::Result<()> {
 /// Anything not in `preferred` goes last, alphabetically.
 pub fn order(plugins: &[PluginInfo], preferred: &[String]) -> Vec<String> {
     let rank: HashMap<String, usize> = preferred.iter().enumerate().map(|(i, n)| (n.to_lowercase(), i)).collect();
-    let base_rank = |n: &str| BASE_MASTERS.iter().position(|b| b.eq_ignore_ascii_case(n));
+    let base_rank = |n: &str| {
+        BASE_MASTERS
+            .iter()
+            .position(|b| b.eq_ignore_ascii_case(n))
+            .or_else(|| TTW_BASE_MASTERS.iter().position(|b| b.eq_ignore_ascii_case(n)).map(|i| BASE_MASTERS.len() + i))
+    };
     let key = |p: &PluginInfo| -> (u8, usize, usize, String) {
         let l = p.name.to_lowercase();
         match base_rank(&p.name) {
@@ -146,6 +163,9 @@ pub struct CheckReport {
     /// Masters whose file is there but which are not ticked (often DLC).
     pub inactive_masters: Vec<(String, String)>,
     pub misordered: Vec<(String, String)>,
+    /// Master-flagged plugins loaded after a non-master plugin: (non_master, master).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub master_after_plugin: Vec<(String, String)>,
     pub unreadable: Vec<(String, String)>,
     pub warnings: Vec<String>,
 }
@@ -155,6 +175,7 @@ impl CheckReport {
         self.missing_masters.is_empty()
             && self.inactive_masters.is_empty()
             && self.misordered.is_empty()
+            && self.master_after_plugin.is_empty()
             && self.unreadable.is_empty()
     }
 }
@@ -165,11 +186,19 @@ impl CheckReport {
 pub fn check(active_in_order: &[String], infos: &HashMap<String, PluginInfo>) -> CheckReport {
     let mut r = CheckReport { active_count: active_in_order.len(), ..Default::default() };
     let pos: HashMap<String, usize> = active_in_order.iter().enumerate().map(|(i, n)| (n.to_lowercase(), i)).collect();
+    let mut first_non_master: Option<&str> = None;
     for (i, name) in active_in_order.iter().enumerate() {
         let Some(info) = infos.get(&name.to_lowercase()) else {
             r.unreadable.push((name.clone(), "plugin file not found in game Data or any enabled mod".into()));
             continue;
         };
+        if info.is_master {
+            if let Some(esp) = first_non_master {
+                r.master_after_plugin.push((esp.to_string(), info.name.clone()));
+            }
+        } else if first_non_master.is_none() {
+            first_non_master = Some(&info.name);
+        }
         for m in &info.masters {
             match pos.get(&m.to_lowercase()) {
                 None if infos.contains_key(&m.to_lowercase()) => r.inactive_masters.push((name.clone(), m.clone())),
@@ -299,6 +328,12 @@ pub(crate) mod tests {
         assert_eq!(r.misordered, vec![("A.esp".to_string(), "B.esp".to_string())]);
         assert_eq!(r.unreadable.len(), 1);
         assert!(!r.is_clean());
+
+        let mut infos2 = infos.clone();
+        infos2.insert("late.esm".into(), info("Late.esm", true, &[]));
+        let r2 = check(&["FalloutNV.esm".into(), "B.esp".into(), "Late.esm".into()], &infos2);
+        assert_eq!(r2.master_after_plugin, vec![("B.esp".to_string(), "Late.esm".to_string())]);
+        assert!(!r2.is_clean());
     }
 
     /// Reads the real game master when a New Vegas install is present.

@@ -132,6 +132,14 @@ pub fn detect(extracted: &Path, subdir: Option<&str>) -> Result<(Layout, Vec<Str
                 rel(extracted, &script)
             );
         }
+        if let Some(data) = crate::paths::child_ci(&cur, "Data").filter(|p| p.is_dir())
+            && !has_root_game_payload(&cur)
+            && (looks_like_data(&data) || fomod_config(&data).is_some())
+        {
+            notes.push(format!("using the archive's {} folder", rel(extracted, &data)));
+            cur = data;
+            continue;
+        }
         if looks_like_data(&cur) {
             return Ok((Layout::Data { root: cur }, notes));
         }
@@ -170,8 +178,18 @@ pub fn detect(extracted: &Path, subdir: Option<&str>) -> Result<(Layout, Vec<Str
     Ok((Layout::Data { root: cur }, notes))
 }
 
+fn has_root_game_payload(dir: &Path) -> bool {
+    let (dirs, files) = entries(dir);
+    files.iter().any(|f| DATA_EXTS.contains(&ext_of(f).as_str()))
+        || dirs.iter().any(|d| {
+            let n = d.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+            matches!(n.as_str(), "meshes" | "textures" | "nvse")
+        })
+}
+
 /// For game-root installs (xNVSE): the folder holding the exe/dll files.
 pub fn detect_game_root(extracted: &Path, subdir: Option<&str>) -> Result<PathBuf> {
+    let explicit = subdir.is_some();
     let mut cur = match subdir {
         Some(s) => {
             crate::paths::check_relative(s)?;
@@ -181,6 +199,9 @@ pub fn detect_game_root(extracted: &Path, subdir: Option<&str>) -> Result<PathBu
         }
         None => extracted.to_path_buf(),
     };
+    if explicit {
+        return Ok(cur);
+    }
     for _ in 0..8 {
         let (dirs, files) = entries(&cur);
         if files.iter().any(|f| matches!(ext_of(f).as_str(), "exe" | "dll"))
@@ -317,5 +338,18 @@ mod tests {
         let (l, notes) = detect(t.path(), None).unwrap();
         assert_eq!(l, Layout::Data { root: t.path().to_path_buf() });
         assert!(notes[0].contains("as-is"));
+    }
+
+    #[test]
+    fn prefers_nested_data_over_config_folder_and_accepts_explicit_game_root_subdir() {
+        let t = tempfile::tempdir().unwrap();
+        touch(t.path(), "config/install.ini");
+        touch(t.path(), "Data/Mod.esp");
+        let (l, _) = detect(t.path(), None).unwrap();
+        assert_eq!(l, Layout::Data { root: t.path().join("Data") });
+
+        let g = tempfile::tempdir().unwrap();
+        touch(g.path(), "CustomConfig/fallout_custom.ini");
+        assert_eq!(detect_game_root(g.path(), Some("CustomConfig")).unwrap(), g.path().join("CustomConfig"));
     }
 }

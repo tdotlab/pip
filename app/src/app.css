@@ -1,31 +1,40 @@
-/* Pip's tokens. The design notes are in docs/DESIGN.md. */
+/* Pip's tokens: neutral ash/charcoal surfaces with subtle crimson accents. */
 :root {
-  --bg: #24221f;        /* the main surface */
-  --side: #1d1b19;      /* nav column, Builder panel */
-  --raised: #2d2a26;    /* header rows, toolbars, menus */
-  --well: #161513;      /* inputs, code, the composer */
-  --line: #3a3632;
-  --line-soft: #2f2c29;
-  --row-alt: #272522;
-  --hover: #302d29;
-  --select: #3e3527;
+  --well: #0d0d0d;        /* inputs, code, the composer */
+  --side: #121212;        /* top bar, inspector, Builder panel, setup cards */
+  --bg: #161616;          /* main canvas */
+  --row-alt: #191919;     /* subtle zebra striping */
+  --raised: #202020;      /* header rows, buttons, menus */
+  --raised-hi: #282828;   /* button hover */
+  --hover: #222222;       /* row / quiet hover */
+  --select: #272727;      /* selected row */
 
-  --text: #d6cfc2;
-  --strong: #f2ece1;
-  --weak: #978f84;
+  --line: #2c2c2c;
+  --line-soft: #212121;
+  --line-hi: #3f3f3f;
 
-  --amber: #f2a93b;     /* needs your decision: primary action, pending changes, steps to do */
-  --amber-dim: #6b4e22;
-  --amber-ink: #1f1608;
-  --ok: #96bb6c;        /* installed, done, no problems */
-  --error: #e5675c;
-  --link: #8fb9d8;
+  --text: #d4d4d4;
+  --strong: #ececec;
+  --weak: #8c8c8c;
+
+  --accent: #e26460;      /* needs your decision: primary action, pending changes, focus */
+  --accent-dim: rgba(226, 100, 96, 0.28);
+  --accent-soft: rgba(226, 100, 96, 0.10);
+  --accent-ink: #fafafa;
+
+  --ok: #4cc38a;          /* installed check passed, setup ready */
+  --ok-soft: rgba(76, 195, 138, 0.11);
+  --ok-border: rgba(76, 195, 138, 0.30);
+  --error: #f0645a;       /* failed or recording alert */
+  --error-soft: rgba(240, 100, 90, 0.12);
+  --error-border: rgba(240, 100, 90, 0.40);
+  --link: #d4d4d4;
 
   --sans: "Barlow", "Segoe UI", system-ui, sans-serif;
   --cond: "Barlow Semi Condensed", "Barlow", "Segoe UI", sans-serif;
   --mono: "JetBrains Mono", Consolas, monospace;
 
-  --r: 4px;
+  --r: 5px;
   color-scheme: dark;
 }
 
@@ -40,55 +49,99 @@ body {
   overflow: hidden;
 }
 button, input, select, textarea { font: inherit; color: inherit; }
-a { color: var(--link); text-decoration: none; }
-a:hover { text-decoration: underline; }
+a { color: var(--link); text-decoration: underline; text-decoration-color: var(--line-hi); text-underline-offset: 2px; }
+a:hover { color: var(--strong); text-decoration-color: var(--accent); }
 code, kbd, .mono { font-family: var(--mono); font-size: 12.5px; }
 
-:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-::selection { background: var(--amber-dim); color: var(--strong); }
+::selection { background: var(--accent-dim); color: var(--strong); }
 
-::-webkit-scrollbar { width: 12px; height: 12px; }
-::-webkit-scrollbar-thumb { background: #3d3935; border: 3px solid transparent; background-clip: content-box; border-radius: 6px; }
-::-webkit-scrollbar-thumb:hover { background-color: #504a44; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb {
+  background: #2f2f2f;
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover { background-color: #444444; }
 ::-webkit-scrollbar-corner { background: transparent; }
 
-/* Buttons: text labels, flat, square-ish. */
+/* Tactile machined buttons */
 .btn {
-  display: inline-flex; align-items: center; gap: 6px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   height: 30px; padding: 0 12px;
-  background: var(--raised); border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
   color: var(--strong); font-weight: 500; white-space: nowrap; cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease, box-shadow 120ms ease;
 }
-.btn:hover { background: #36332e; border-color: #504a44; }
-.btn:active { background: #2a2724; }
-.btn:disabled { color: var(--weak); background: transparent; cursor: default; border-color: var(--line-soft); }
-.btn.primary { background: var(--amber); border-color: var(--amber); color: var(--amber-ink); font-weight: 600; }
-.btn.primary:hover { background: #f7b85a; }
-.btn.primary:disabled { background: transparent; color: var(--weak); border-color: var(--line-soft); font-weight: 500; }
-.btn.quiet { background: transparent; border-color: transparent; color: var(--text); }
-.btn.quiet:hover { background: var(--hover); border-color: var(--line); color: var(--strong); }
+.btn:hover { background: var(--raised-hi); border-color: var(--line-hi); }
+.btn:active:not(:disabled) { transform: translateY(0.5px); background: #1a1a1a; }
+.btn:disabled {
+  color: var(--weak); background: transparent; cursor: default;
+  border-color: var(--line-soft); box-shadow: none; opacity: 0.7;
+}
+
+.btn.primary {
+  background: linear-gradient(180deg, #c24240 0%, #aa3331 100%);
+  border-color: #962c2a;
+  color: var(--accent-ink);
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 2px rgba(0, 0, 0, 0.4);
+}
+.btn.primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #cf4b48 0%, #b83b38 100%);
+  border-color: #c24240;
+}
+.btn.primary:active:not(:disabled) {
+  background: linear-gradient(180deg, #aa3331 0%, #962c2a 100%);
+}
+.btn.primary:disabled {
+  background: transparent; color: var(--weak); border-color: var(--line-soft);
+  font-weight: 500; box-shadow: none; opacity: 0.7;
+}
+
+.btn.quiet {
+  background: transparent; border-color: transparent; box-shadow: none; color: var(--text);
+}
+.btn.quiet:hover:not(:disabled) {
+  background: var(--hover); border-color: var(--line); color: var(--strong);
+}
+
 .btn.small { height: 26px; padding: 0 9px; font-size: 13px; }
+.btn.icon { width: 28px; height: 28px; padding: 0; }
+.btn.icon.small { width: 26px; height: 26px; padding: 0; }
 
 .field {
-  height: 30px; padding: 0 9px;
+  height: 30px; padding: 0 10px;
   background: var(--well); border: 1px solid var(--line); border-radius: var(--r);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
   color: var(--strong);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 .field::placeholder { color: var(--weak); }
-.field:focus { outline: none; border-color: var(--amber); }
+.field:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35), 0 0 0 2px rgba(217, 83, 79, 0.16);
+}
 
 .check {
   appearance: none; width: 15px; height: 15px; margin: 0; flex: none;
-  border: 1px solid #5a544d; border-radius: 3px; background: var(--well); cursor: pointer;
+  border: 1px solid #454545; border-radius: 3.5px; background: var(--well); cursor: pointer;
   display: inline-grid; place-content: center;
+  transition: background 100ms ease, border-color 100ms ease;
 }
-.check:checked { background: #c9c0b1; border-color: #c9c0b1; }
+.check:hover:not(:disabled) { border-color: #666666; }
+.check:checked { background: #dfdfdf; border-color: #dfdfdf; }
 .check:checked::after {
   content: ""; width: 8px; height: 4px; margin-top: -2px;
-  border: 2px solid #24221f; border-top: 0; border-right: 0; transform: rotate(-45deg);
+  border: 2px solid #0d0d0d; border-top: 0; border-right: 0; transform: rotate(-45deg);
 }
-.check:disabled { opacity: .5; cursor: default; }
+.check:disabled { opacity: 0.45; cursor: default; }
 
 .weak { color: var(--weak); }
 .strong { color: var(--strong); }

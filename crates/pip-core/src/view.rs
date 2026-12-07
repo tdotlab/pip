@@ -50,6 +50,8 @@ pub struct ModView {
     pub steps: Option<String>,
     pub nexus: Option<u64>,
     pub url: Option<String>,
+    pub archive: Option<String>,
+    pub subdir: Option<String>,
     pub fomod: BTreeMap<String, Vec<String>>,
     pub nexus_name: Option<String>,
     pub author: Option<String>,
@@ -106,14 +108,16 @@ pub fn pack(recipe_path: &Path, inst: Option<&Instance>, profile: Option<&str>) 
         .map(|m| {
             let key = m.name.to_lowercase();
             let locked = by_name.get(&key).copied();
-            let mod_dir = inst.map(|i| i.mods_dir.join(&m.name));
-            let status = status(m, locked, &state, mod_dir.as_deref());
+            let safe_name = crate::paths::check_single_name(&m.name, "mod folder name").is_ok();
+            let mod_dir = inst.filter(|_| safe_name).map(|i| i.mods_dir.join(&m.name));
+            let status = status(m, locked, &state, mod_dir.as_deref(), planned);
             let ticked = modlist.get(&key).copied();
             let changed = m.target == Target::Data
                 && match (m.enabled, ticked) {
                     (true, Some(s)) => status == Status::Installed && s != ModState::Enabled,
+                    (true, None) => status == Status::Installed,
                     (false, Some(s)) => s == ModState::Enabled,
-                    (_, None) => false,
+                    (false, None) => false,
                 };
             let plugins = match (&mod_dir, m.target) {
                 (Some(d), Target::Data) => plugins::list_in(d)
@@ -131,6 +135,8 @@ pub fn pack(recipe_path: &Path, inst: Option<&Instance>, profile: Option<&str>) 
                 steps: m.steps.clone(),
                 nexus: m.nexus,
                 url: m.url.clone(),
+                archive: m.archive.clone(),
+                subdir: m.subdir.clone(),
                 fomod: m.fomod.clone(),
                 nexus_name: locked.and_then(|l| l.nexus_name.clone()),
                 author: locked.and_then(|l| l.author.clone()),
@@ -154,7 +160,30 @@ pub fn pack(recipe_path: &Path, inst: Option<&Instance>, profile: Option<&str>) 
     })
 }
 
-fn status(m: &ModEntry, locked: Option<&LockedMod>, state: &State, mod_dir: Option<&Path>) -> Status {
+fn entry_matches_lock(m: &ModEntry, l: &LockedMod) -> bool {
+    if m.target != l.target || m.nexus != l.nexus_mod || m.subdir != l.subdir || m.fomod != l.fomod {
+        return false;
+    }
+    if let Some(u) = &m.url {
+        return l.files.len() == 1 && l.files[0].url.as_deref() == Some(u.as_str());
+    }
+    if let Some(a) = &m.archive {
+        let base = Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return l.files.len() == 1 && l.files[0].local.is_some() && l.files[0].file_name.eq_ignore_ascii_case(&base);
+    }
+    if m.files.is_empty() {
+        return l.files.len() == 1;
+    }
+    if m.files.len() != l.files.len() {
+        return false;
+    }
+    m.files.iter().zip(&l.files).all(|(sel, lf)| match sel {
+        FileSel::Id(id) => lf.file_id == Some(*id),
+        FileSel::Name(n) => lf.display_name.to_lowercase().contains(&n.to_lowercase()),
+    })
+}
+
+fn status(m: &ModEntry, locked: Option<&LockedMod>, state: &State, mod_dir: Option<&Path>, planned: bool) -> Status {
     let key = m.name.to_lowercase();
     if m.target == Target::Manual {
         return if !m.enabled {
@@ -172,25 +201,27 @@ fn status(m: &ModEntry, locked: Option<&LockedMod>, state: &State, mod_dir: Opti
     if m.target == Target::Data && !mod_dir.is_some_and(Path::is_dir) {
         return Status::New;
     }
-    match locked {
-        Some(l) if l.fingerprint() != rec.fingerprint || l.target != rec.target => Status::Update,
-        Some(l)
-            if l.files.iter().any(|f| {
-                let Some(path) = &f.local else { return false };
-                if f.sha256.is_none() {
-                    return true;
-                }
-                match fs::metadata(path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(_) => true,
-                    Ok(_) => crate::lock::archive_sha256(path).ok().as_ref() != f.sha256.as_ref(),
-                }
-            }) =>
-        {
-            Status::Update
-        }
-        _ => Status::Installed,
+    let Some(l) = locked else {
+        return Status::Update;
+    };
+    if !planned && !entry_matches_lock(m, l) {
+        return Status::Update;
     }
+    if l.fingerprint() != rec.fingerprint || l.target != rec.target {
+        return Status::Update;
+    }
+    let stale_local = l.files.iter().any(|f| {
+        let Some(path) = &f.local else { return false };
+        if f.sha256.is_none() {
+            return true;
+        }
+        match fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+            Ok(_) => crate::lock::archive_sha256(path).ok().as_ref() != f.sha256.as_ref(),
+        }
+    });
+    if stale_local { Status::Update } else { Status::Installed }
 }
 
 fn files(m: &ModEntry, locked: Option<&LockedMod>, inst: Option<&Instance>) -> Vec<FileView> {
@@ -297,6 +328,7 @@ pub fn plugins(inst: &Instance, profile: Option<&str>) -> Result<PluginsView> {
 /// place, or an installed official DLC that is not ticked.
 fn fixable(c: &CheckReport) -> bool {
     !c.misordered.is_empty()
+        || !c.master_after_plugin.is_empty()
         || c.inactive_masters.iter().any(|(_, m)| BASE_MASTERS.iter().any(|b| b.eq_ignore_ascii_case(m)))
 }
 
@@ -310,6 +342,9 @@ pub fn problem_lines(c: &CheckReport) -> Vec<String> {
     }
     for (p, m) in &c.misordered {
         out.push(format!("{p} loads before its master {m}."));
+    }
+    for (p, m) in &c.master_after_plugin {
+        out.push(format!("{m} is a master file and must load before {p}."));
     }
     for (p, why) in &c.unreadable {
         out.push(format!("{p} could not be read: {why}"));
@@ -449,7 +484,7 @@ fn nxm_handler() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let out = mo2::quiet_command("reg")
+    let out = mo2::quiet_command_path(&mo2::system32_exe("reg.exe"))
         .args(["query", r"HKCU\Software\Classes\nxm\shell\open\command", "/ve"])
         .output()
         .ok()?;
@@ -530,6 +565,19 @@ mod tests {
         assert!(!v.planned);
         assert_eq!(v.mods[1].status, Status::Disabled);
         assert!(v.mods[1].changed);
+
+        // Editing a mod without replanning shows Update, and removing lock shows Update rather than Installed.
+        fs::write(
+            &recipe,
+            "[pack]\nname = \"P\"\n\n[[mod]]\nname = \"A\"\nnexus = 1\nsubdir = \"Opt\"\ncategory = \"Fixes\"\n\n\
+             [[mod]]\nname = \"B\"\nnexus = 2\n\n[[mod]]\nname = \"Step\"\ntarget = \"manual\"\nsteps = \"Do it.\"\n",
+        )
+        .unwrap();
+        let v2 = pack(&recipe, Some(&inst), None).unwrap();
+        assert_eq!(v2.mods[0].status, Status::Update);
+        fs::remove_file(lock::lock_path(&recipe)).unwrap();
+        let v3 = pack(&recipe, Some(&inst), None).unwrap();
+        assert_eq!(v3.mods[0].status, Status::Update);
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub fn run() {
             pack::mark_step,
             pack::install,
             pack::play,
-            pack::open_path,
+            pack::open_folder,
             pack::folders,
             builder::builder_status,
             builder::builder_login,

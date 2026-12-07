@@ -1,5 +1,7 @@
 export function bytes(n) {
   if (n == null) return "";
+  if (n === 0) return "0 B";
+  if (n < 1024) return `${Math.round(n)} B`;
   if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
   if (n < 1000 * 1024 ** 2) return `${(n / 1024 ** 2).toFixed(n < 10 * 1024 ** 2 ? 1 : 0)} MB`;
   return `${(n / 1024 ** 3).toFixed(1)} GB`;

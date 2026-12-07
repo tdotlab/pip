@@ -28,14 +28,14 @@ list stays the place where decisions are made.
 
 | Token | Hex | Means |
 |---|---|---|
-| `--amber` | `#f2a93b` | Needs your decision: primary action, suggested changes, steps to do, focus, active tab |
-| `--ok` | `#96bb6c` | A check passed (plugin check, Setup items) |
-| `--error` | `#e5675c` | Something failed |
-| `--weak` | `#978f84` | Normal, settled state (Installed, Downloaded, Done) |
+| `--accent` | `#d9534f` | Needs your decision: primary action, suggested changes, steps to do, focus, active tab |
+| `--ok` | `#4cc38a` | A check passed (plugin check, Setup items) |
+| `--error` | `#f0645a` | Something failed |
+| `--weak` | `#8c8c8c` | Normal, settled state (Installed, Downloaded, Done) |
 
 Normal state stays quiet. A list where every row says "Installed" in green is
-noise; colour marks only what is different. The base is a warm graphite
-(`--bg #24221f`, `--side #1d1b19`, `--well #161513`), not blue-black.
+noise; colour marks only what is different. The base is neutral ash charcoal
+(`--bg #161616`, `--side #121212`, `--well #0d0d0d`).
 
 ## Type
 
@@ -54,8 +54,9 @@ the app, not a pasted chat window.
   ("You're using your ChatGPT plan"), "Using ChatGPT plan" with Manage usage
   under the composer, and a "Usage limit reached" card with Manage usage as its
   main action.
-- Model and reasoning effort sit in the composer. Account actions (usage,
-  another account, sign out) sit in the panel header.
+- Model and reasoning effort sit in the composer, alongside local Whisper
+  dictation (`Alt+M`, with live level bars in place while recording). Account
+  actions (usage, another account, sign out) sit in the panel header.
 - Tool use is one collapsible "Worked for Xs" box per turn: tool calls, web
   searches and edits, with output on click.
 - Builder edits the pack only through a proposal ("Changes to <pack>"): a

@@ -112,6 +112,9 @@ The CLI was called `pipnv` during the live runs below.
 - Old managed mod folders accumulate in `.pip-mod-backups` next to the mods
   directory. Rollback after a failed final rename has not been fault-injected;
   the old folder is retained if automatic restore itself fails.
+- `validate_url` blocks literal loopback/private IPs and HTTP downgrades on
+  redirects, but DNS hostnames are not resolved and pinned at connect time
+  (DNS rebinding is not prevented).
 - FOMOD version requirements (game, script extender, mod manager) are assumed
   met.
 - A FOMOD is evaluated when its mod is installed. If its fingerprint (files,
@@ -206,6 +209,24 @@ Known limits of the desktop approval boundary:
   parent directory, while Windows directory entries are not explicitly flushed;
   abrupt process exit is tested, not power loss.
 - A recipe whose pre-turn text did not parse can only be discarded.
+- Desktop app: UI/Whisper voice pipeline fixes and theme updates checked via
+  production build only; end-to-end mic recording, WebGPU/WASM fallback, and live
+  Builder thread recovery need runtime verification in the desktop app.
+
+Verified after audit hardening, 2026-12-07:
+
+- Root offline workspace (`cargo test --workspace`): `pip-core` (109) + `pipmod`
+  (2), covering hardened `https://`/path/archive/profile validation, DPAPI
+  `nexus.key` round-trip, zip entry/size/symlink limits, targeted FOMOD XML
+  probing, TTW master ordering + `master_after_plugin`, disabled `manual`/`data`
+  mods, transactional `game-root` rollback, and CLI exit code 2 on `install`.
+- Desktop offline tests (`cargo test` in `app/src-tauri`, 43): `open_folder`
+  allowlist/validation, trimmed capabilities, corrupted-settings guard, strict
+  OAuth/refresh/host-ID/SSE bounds, targeted FOMOD reading, and `MAX_DEGRADE`
+  bounds.
+- Frontend production build (`npm.cmd run build` in `app/`): clean single-WASM
+  bundle (`ort-wasm-simd-threaded.asyncify-*.wasm` at ~26.86 MB + `.mjs` glue,
+  no duplicate variants).
 
 ### Builder, unverified against OpenAI
 

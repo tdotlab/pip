@@ -34,11 +34,15 @@ impl Settings {
         Ok(config::config_dir()?.join("desktop.json"))
     }
     pub fn load() -> Settings {
-        Settings::path()
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        Settings::load_checked().unwrap_or_default()
+    }
+    pub fn load_checked() -> Result<Settings> {
+        let p = Settings::path()?;
+        match std::fs::read_to_string(&p) {
+            Ok(t) => serde_json::from_str(&t).with_context(|| format!("parsing {}", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+        }
     }
     fn save(&self) -> Result<()> {
         let p = Settings::path()?;
@@ -136,7 +140,7 @@ pub async fn select_pack(state: State<'_, Builder>, path: PathBuf) -> Result<Pac
         let _gate = builder.idle()?;
         let r = Recipe::load(&path)?;
         r.validate()?;
-        let mut s = Settings::load();
+        let mut s = Settings::load_checked()?;
         s.remember(&path);
         s.save()?;
         pack_view(&s, &path)
@@ -147,11 +151,21 @@ pub async fn select_pack(state: State<'_, Builder>, path: PathBuf) -> Result<Pac
 #[tauri::command]
 pub async fn open_recipe(app: AppHandle, state: State<'_, Builder>) -> Result<Option<PackView>, String> {
     use tauri_plugin_dialog::DialogExt;
-    let picked =
-        app.dialog().file().add_filter("Pip recipe", &["toml"]).set_title("Open a recipe").blocking_pick_file();
-    let Some(file) = picked else { return Ok(None) };
-    let path = file.into_path().map_err(|e| e.to_string())?;
-    select_pack(state, path).await.map(Some)
+    let builder = state.inner().clone();
+    blocking(move || {
+        let _gate = builder.idle()?;
+        let picked =
+            app.dialog().file().add_filter("Pip recipe", &["toml"]).set_title("Open a recipe").blocking_pick_file();
+        let Some(file) = picked else { return Ok(None) };
+        let path = file.into_path().map_err(|e| anyhow!("{e}"))?;
+        let r = Recipe::load(&path)?;
+        r.validate()?;
+        let mut s = Settings::load_checked()?;
+        s.remember(&path);
+        s.save()?;
+        pack_view(&s, &path).map(Some)
+    })
+    .await
 }
 
 /// Make an empty recipe in Pip's packs folder and open it.
@@ -171,7 +185,7 @@ pub async fn new_pack(state: State<'_, Builder>) -> Result<PackView, String> {
             .find(|(_, p)| !p.exists())
             .unwrap();
         std::fs::write(&path, format!("[pack]\nname = \"{name}\"\n"))?;
-        let mut s = Settings::load();
+        let mut s = Settings::load_checked()?;
         s.remember(&path);
         s.save()?;
         pack_view(&s, &path)
@@ -211,7 +225,7 @@ pub async fn choose_instance(state: State<'_, Builder>, instance: String) -> Res
         if !i.is_new_vegas() {
             bail!("{instance} is not a New Vegas instance");
         }
-        let mut s = Settings::load();
+        let mut s = Settings::load_checked()?;
         s.instance = Some(instance);
         s.profile = None;
         s.save()
@@ -382,20 +396,40 @@ pub async fn install(app: AppHandle, state: State<'_, Builder>) -> Result<Instal
         let path = s.current()?;
         let inst = s.instance()?;
         // `apply` refuses too; asking first saves planning against Nexus.
-        if let Some(why) = mo2::busy() {
+        if let Some(why) = mo2::check_busy()? {
             bail!("{why}.");
         }
-        let nexus = Nexus::from_config()?;
         let lp = lock::lock_path(&path);
         let fresh = lp.is_file() && !Lock::load(&lp)?.is_stale(&path)?;
+        let parsed = Recipe::load(&path)?;
         let lock = if fresh {
             Lock::load(&lp)?
         } else {
             let _ = app.emit("install-progress", Progress { phase: "plan", current: String::new(), done: 0, total: 0 });
-            let (l, _) = lock::plan(&path, &nexus).context("planning the pack against Nexus")?;
+            let needs_plan_nexus = parsed.mods.iter().any(|m| m.nexus.is_some());
+            let (l, _) = if needs_plan_nexus {
+                let nexus = Nexus::from_config()?;
+                lock::plan(&path, &nexus).context("planning the pack against Nexus")?
+            } else {
+                lock::plan(&path, &Nexus::new("")).context("planning the pack")?
+            };
             l.save(&lp)?;
             l
         };
+        let state = apply::State::load(&inst).unwrap_or_default();
+        let needs_fetch_nexus = lock.mods.iter().any(|m| {
+            if !m.enabled || m.target == Target::Manual {
+                return false;
+            }
+            let fp = m.fingerprint();
+            let up_to_date = state.mods.get(&m.name.to_lowercase()).is_some_and(|r| r.fingerprint == fp)
+                && (m.target == Target::GameRoot || inst.mods_dir.join(&m.name).is_dir());
+            if up_to_date {
+                return false;
+            }
+            m.files.iter().any(|f| f.file_id.is_some() && !apply::archive_cached(m, f, &inst))
+        });
+        let nexus = if needs_fetch_nexus { Nexus::from_config()? } else { Nexus::new("") };
         let total: u64 = lock
             .mods
             .iter()
@@ -431,7 +465,7 @@ pub async fn play(state: State<'_, Builder>) -> Result<(), String> {
     let builder = state.inner().clone();
     blocking(move || {
         let _gate = builder.exclusive()?;
-        if let Some(why) = mo2::busy() {
+        if let Some(why) = mo2::check_busy()? {
             bail!("{why}.");
         }
         let s = Settings::load();
@@ -447,7 +481,13 @@ pub async fn play(state: State<'_, Builder>) -> Result<(), String> {
         };
         let mut cmd = std::process::Command::new(&exe);
         let global = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ModOrganizer"));
-        if inst.ini_path.parent().and_then(Path::parent) == global.as_deref() {
+        let is_global = match (inst.ini_path.parent().and_then(Path::parent), global.as_deref()) {
+            (Some(parent), Some(g)) => {
+                parent == g || (cfg!(windows) && parent.to_string_lossy().eq_ignore_ascii_case(&g.to_string_lossy()))
+            }
+            _ => false,
+        };
+        if is_global {
             cmd.args(["-i", &setup.mo2.instance]);
         }
         cmd.arg("run").arg(&target);
@@ -457,10 +497,34 @@ pub async fn play(state: State<'_, Builder>) -> Result<(), String> {
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderKind {
+    Downloads,
+    Mods,
+    Pack,
+}
+
 #[tauri::command]
-pub fn open_path(app: AppHandle, path: PathBuf) -> Result<(), String> {
+pub async fn open_folder(app: AppHandle, which: FolderKind) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    app.opener().open_path(path.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
+    blocking(move || {
+        let s = Settings::load();
+        let path = match which {
+            FolderKind::Downloads => s.instance()?.downloads_dir,
+            FolderKind::Mods => s.instance()?.mods_dir,
+            FolderKind::Pack => s
+                .current
+                .as_ref()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .ok_or_else(|| anyhow!("no pack is open"))?,
+        };
+        if !path.is_dir() {
+            bail!("folder {} does not exist yet", path.display());
+        }
+        app.opener().open_path(path.to_string_lossy(), None::<&str>).map_err(|e| anyhow!("{e}"))
+    })
+    .await
 }
 
 /// Folders the window may want to open.
