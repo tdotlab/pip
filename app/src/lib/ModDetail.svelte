@@ -108,7 +108,7 @@
     flex: none; height: 232px; overflow: auto;
     border-top: 1px solid var(--line); background: var(--side);
     padding: 12px 16px 16px;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.02);
+    
   }
   .title {
     display: flex; align-items: center; gap: 10px; flex-wrap: wrap;

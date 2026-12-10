@@ -266,12 +266,12 @@
             <svg width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
               <defs>
                 <linearGradient id="empty-die" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0" stop-color="#242424" />
-                  <stop offset="1" stop-color="#141414" />
+                  <stop offset="0" stop-color="#28231c" />
+                  <stop offset="1" stop-color="#15120e" />
                 </linearGradient>
               </defs>
-              <rect x="4" y="4" width="56" height="56" rx="13" fill="url(#empty-die)" stroke="#343434" stroke-width="2" />
-              <circle cx="32" cy="32" r="10.5" fill="#c94642" />
+              <rect x="4" y="4" width="56" height="56" rx="13" fill="url(#empty-die)" stroke="#3a332a" stroke-width="2" />
+              <circle cx="32" cy="32" r="10.5" fill="#d6443a" />
             </svg>
           </div>
           <p class="weak">Builder works on <span class="strong">this pack</span> and can see your Mod Organizer setup. Ask or dictate what you want:</p>
@@ -466,7 +466,7 @@
   .composer:focus-within { border-color: var(--line-hi); }
   .composer.recording {
     border-color: var(--error-border);
-    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 2px rgba(240, 100, 90, 0.14);
+    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 2px var(--accent-soft);
   }
   textarea {
     display: block; width: 100%; resize: none; border: 0; outline: none; background: none;

@@ -28,14 +28,20 @@ list stays the place where decisions are made.
 
 | Token | Hex | Means |
 |---|---|---|
-| `--accent` | `#d9534f` | Needs your decision: primary action, suggested changes, steps to do, focus, active tab |
-| `--ok` | `#4cc38a` | A check passed (plugin check, Setup items) |
+| `--accent` | `#e8574b` | Needs your decision: primary action, suggested changes, steps to do |
+| `--ok` | `#8cc47a` | A check passed (plugin check, Setup items) |
 | `--error` | `#f0645a` | Something failed |
-| `--weak` | `#8c8c8c` | Normal, settled state (Installed, Downloaded, Done) |
+| `--weak` | `#948a79` | Normal, settled state (Installed, Downloaded, Done) |
 
 Normal state stays quiet. A list where every row says "Installed" in green is
-noise; colour marks only what is different. The base is neutral ash charcoal
-(`--bg #161616`, `--side #121212`, `--well #0d0d0d`).
+noise; colour marks only what is different. Red is casino-die red and is kept
+for decisions only: the active tab, the selected row, focus rings and resize
+handles are bone, not red. Filled red (`--accent-fill`) appears on one button
+at a time. Buttons are flat; no gradients or bevels.
+
+The base is Mojave after dark: warm umber surfaces (`--bg #171410`,
+`--side #12100d`, `--well #0d0b09`) with bone text (`--text #d8cfbf`). Category
+separators read like signage: condensed heading, a rule running to the count.
 
 ## Type
 

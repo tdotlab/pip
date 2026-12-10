@@ -168,7 +168,7 @@
   }
   .card {
     background: var(--side); border: 1px solid var(--line); border-radius: 7px;
-    padding: 16px 18px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+    padding: 16px 18px;
   }
   .cardhead {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -193,17 +193,17 @@
 
   .voicecfg { flex-direction: column; align-items: flex-start; gap: 6px; }
   .segctrl {
-    display: inline-flex; padding: 2px; border-radius: 6px;
+    display: inline-flex; flex-wrap: wrap; max-width: 100%; padding: 2px; border-radius: 6px;
     background: var(--well); border: 1px solid var(--line); gap: 2px;
   }
   .segbtn {
     display: inline-flex; align-items: center; gap: 5px;
-    height: 25px; padding: 0 9px; border: 0; border-radius: 4px;
+    height: 25px; padding: 0 9px; border: 0; border-radius: 4px; white-space: nowrap;
     background: transparent; color: var(--weak); font-size: 12.5px; cursor: pointer;
     transition: background 100ms ease, color 100ms ease;
   }
   .segbtn:hover { color: var(--text); }
-  .segbtn.on { background: var(--raised); color: var(--strong); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05); }
+  .segbtn.on { background: var(--raised); color: var(--strong); }
   .vsz { font-size: 11.5px; }
   .vstatus { font-size: 12px; }
 </style>

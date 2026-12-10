@@ -32,12 +32,12 @@
     <svg width="24" height="24" viewBox="0 0 64 64" aria-hidden="true">
       <defs>
         <linearGradient id="top-die" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" stop-color="#242424" />
-          <stop offset="1" stop-color="#141414" />
+          <stop offset="0" stop-color="#28231c" />
+          <stop offset="1" stop-color="#15120e" />
         </linearGradient>
       </defs>
-      <rect x="4" y="4" width="56" height="56" rx="13" fill="url(#top-die)" stroke="#343434" stroke-width="2" />
-      <circle cx="32" cy="32" r="10.5" fill="#c94642" />
+      <rect x="4" y="4" width="56" height="56" rx="13" fill="url(#top-die)" stroke="#3a332a" stroke-width="2" />
+      <circle cx="32" cy="32" r="10.5" fill="#d6443a" />
     </svg>
     <span class="word">Pip</span>
   </div>
@@ -148,7 +148,7 @@
   }
   .installing .bar {
     position: absolute; left: 0; top: 0; bottom: 0;
-    background: linear-gradient(90deg, rgba(217, 83, 79, 0.28) 0%, rgba(217, 83, 79, 0.45) 100%);
+    background: linear-gradient(90deg, var(--accent-soft) 0%, var(--accent-dim) 100%);
     transition: width 180ms linear;
   }
   .installing .lbl { position: relative; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

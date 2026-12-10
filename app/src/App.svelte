@@ -182,8 +182,8 @@
     width: 1px; height: 28px; border-radius: 1px; background: var(--line-hi); opacity: 0;
     transition: opacity 120ms ease;
   }
-  .grip:hover, .grip.dragging { background: var(--accent-dim); }
-  .grip:hover::after, .grip.dragging::after { opacity: 1; background: var(--accent); }
+  .grip:hover, .grip.dragging { background: var(--line); }
+  .grip:hover::after, .grip.dragging::after { opacity: 1; background: var(--weak); }
 
   .tabs {
     display: flex; align-items: stretch; gap: 2px; padding: 0 12px;
@@ -199,14 +199,13 @@
   .ticon { opacity: 0.72; flex: none; transition: opacity 120ms ease, color 120ms ease; }
   .tab:hover .ticon, .tab.on .ticon { opacity: 1; }
   .tab.on { color: var(--strong); }
-  .tab.on .ticon { color: var(--accent); }
   .tab.on::after {
     content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px;
-    height: 2px; border-radius: 2px 2px 0 0; background: var(--accent);
+    height: 2px; border-radius: 2px 2px 0 0; background: var(--strong);
   }
   .count {
     padding: 0 6px; border-radius: 999px;
-    background: #b83230; color: var(--accent-ink); font: 600 11.5px/16px var(--sans);
+    background: var(--accent-fill); color: var(--accent-ink); font: 600 11.5px/16px var(--sans);
   }
   .attndot {
     width: 6px; height: 6px; border-radius: 50%; background: var(--accent);

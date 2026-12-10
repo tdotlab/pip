@@ -50,7 +50,7 @@
   .you {
     padding: 9px 12px; margin-bottom: 10px; white-space: pre-wrap;
     background: var(--raised); border: 1px solid var(--line); border-radius: 7px;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+    
     color: var(--strong); line-height: 1.45;
   }
   .reply { color: var(--text); line-height: 1.58; }
