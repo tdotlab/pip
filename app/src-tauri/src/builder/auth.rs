@@ -92,6 +92,88 @@ pub struct Saved {
     pub active: Option<String>,
     /// The "You're using your ChatGPT plan" note was shown.
     pub welcomed: bool,
+    /// An OpenAI API key, used instead of the ChatGPT sign-in while it is set.
+    pub api_key: Option<Secret>,
+    /// Where the key goes when it is not OpenAI's: a Chat Completions base
+    /// URL such as OpenRouter's, without a trailing slash.
+    pub api_base: Option<String>,
+}
+
+/// A secret that never prints itself.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// What an API key looks like. OpenAI's start with `sk-`; other providers'
+/// vary, so for them only the length and the absence of spaces are checked.
+pub fn check_key_shape(key: &str, other_provider: bool) -> Result<&str> {
+    let key = key.trim();
+    let plain = (8..=400).contains(&key.len())
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'|'));
+    if other_provider {
+        if !plain {
+            bail!("That doesn't look like an API key. It has no spaces or line breaks.");
+        }
+    } else if !(plain && key.starts_with("sk-") && key.len() >= 20) {
+        bail!("That doesn't look like an OpenAI API key. It starts with sk- and has no spaces.");
+    }
+    Ok(key)
+}
+
+/// Check a provider address the person typed. `None` means OpenAI itself
+/// (the default, or its own address). Anything else must be https, or http
+/// to this computer (a local server), and is kept without a trailing slash.
+pub fn normalize_base(url: &str) -> Result<Option<String>> {
+    let url = url.trim().trim_end_matches('/');
+    if url.is_empty() || url.eq_ignore_ascii_case("https://api.openai.com/v1") {
+        return Ok(None);
+    }
+    let rest = url.strip_prefix("https://").or_else(|| {
+        let r = url.strip_prefix("http://")?;
+        let host = r.split(['/', ':']).next().unwrap_or("");
+        matches!(host, "localhost" | "127.0.0.1" | "[::1]").then_some(r)
+    });
+    let Some(rest) = rest else {
+        bail!("The provider address must start with https:// (http:// works for this computer only).");
+    };
+    if rest.is_empty() || url.bytes().any(|b| b.is_ascii_whitespace() || b == b'?' || b == b'#') {
+        bail!("That provider address doesn't look right. Example: https://openrouter.ai/api/v1");
+    }
+    Ok(Some(url.to_string()))
+}
+
+/// Keep an API key (already checked with its provider; `base` is the
+/// provider's address, `None` for OpenAI). It is used from now on in place
+/// of the ChatGPT sign-in, which stays saved.
+pub fn set_api_key(store: &Store, lock: &Mutex<()>, key: &str, base: Option<&str>) -> Result<()> {
+    let key = check_key_shape(key, base.is_some())?;
+    let _guard = lock.lock().unwrap();
+    let _file_lock = store.lock_file()?;
+    let mut saved = store.load_strict()?;
+    if saved.host_id.is_empty() {
+        saved.host_id = format!("urn:uuid:{}", uuid_v4());
+    }
+    saved.api_key = Some(Secret(key.to_string()));
+    saved.api_base = base.map(str::to_string);
+    store.save(&saved)
+}
+
+/// Forget the API key.
+pub fn clear_api_key(store: &Store, lock: &Mutex<()>) -> Result<()> {
+    let _guard = lock.lock().unwrap();
+    let _file_lock = store.lock_file()?;
+    let mut saved = store.load_strict()?;
+    let (had_key, had_base) = (saved.api_key.take().is_some(), saved.api_base.take().is_some());
+    if had_key || had_base {
+        store.save(&saved)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -771,6 +853,9 @@ fn complete(
         None => saved.accounts.push(account),
     }
     saved.active = Some(client_id);
+    // Signing in with ChatGPT is a choice to use the plan.
+    saved.api_key = None;
+    saved.api_base = None;
     store.save(&saved)?;
     Ok(if plan { Outcome::SignedIn } else { Outcome::NoPlan })
 }
@@ -805,6 +890,9 @@ pub fn access_token(ep: &Endpoints, store: &Store, lock: &Mutex<()>, force: bool
     let _guard = lock.lock().unwrap();
     let _file_lock = store.lock_file()?;
     let mut saved = store.load_strict()?;
+    if let Some(key) = &saved.api_key {
+        return Ok(key.0.clone());
+    }
     let account = saved.active_mut().ok_or(NotReady::SignedOut)?;
     let tokens = account.tokens.as_ref().ok_or(NotReady::Expired)?;
     if !tokens.plan_enabled() {
@@ -937,6 +1025,90 @@ mod tests {
         assert!(s.host_id.starts_with("urn:uuid:"));
         assert_eq!(s.host_id.len(), "urn:uuid:".len() + 36);
         assert_eq!(&s.host_id[23..24], "4");
+    }
+
+    #[test]
+    fn keys_are_checked_for_shape_and_never_printed() {
+        assert!(check_key_shape("  sk-proj-abcdefghijklmnop_QRST-1234  ", false).is_ok());
+        for bad in [
+            "",
+            "sk-short",
+            "pk-abcdefghijklmnopqrstuvwx",
+            "sk-abcdefghijklmnopqrs tuvwx",
+            "sk-abcdefghijklmnopqrstuv
+",
+        ] {
+            // A trailing newline is trimmed, so only the others are refused.
+            if bad.trim() == "sk-abcdefghijklmnopqrstuv" {
+                assert!(check_key_shape(bad, false).is_ok());
+            } else {
+                assert!(check_key_shape(bad, false).is_err(), "{bad:?}");
+            }
+        }
+        let saved = Saved { api_key: Some(Secret("sk-secretsecretsecretsecret".into())), ..Default::default() };
+        assert!(!format!("{saved:?}").contains("secretsecret"));
+    }
+
+    #[test]
+    fn an_api_key_stands_in_for_the_sign_in_until_cleared_or_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let lock = Mutex::new(());
+        let ep = Endpoints::openai();
+        let key = "sk-test0123456789abcdefghij";
+
+        assert!(access_token(&ep, &store, &lock, false).is_err(), "nothing saved yet");
+        assert!(set_api_key(&store, &lock, "nope", None).is_err());
+        set_api_key(&store, &lock, &format!(" {key} "), None).unwrap();
+        assert_eq!(access_token(&ep, &store, &lock, false).unwrap(), key);
+        assert_eq!(access_token(&ep, &store, &lock, true).unwrap(), key, "never refreshed");
+        // Not readable as plain JSON on Windows.
+        if cfg!(windows) {
+            let raw = std::fs::read(dir.path().join("chatgpt.bin")).unwrap();
+            assert!(!String::from_utf8_lossy(&raw).contains(key));
+        }
+        assert!(store.load().host_id.starts_with("urn:uuid:"));
+
+        clear_api_key(&store, &lock).unwrap();
+        assert!(store.load().api_key.is_none());
+        assert!(access_token(&ep, &store, &lock, false).is_err());
+    }
+
+    #[test]
+    fn other_providers_keep_their_own_address_and_keys() {
+        assert_eq!(normalize_base("").unwrap(), None);
+        assert_eq!(normalize_base("https://api.openai.com/v1/").unwrap(), None);
+        assert_eq!(
+            normalize_base(" https://openrouter.ai/api/v1/ ").unwrap().as_deref(),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(normalize_base("http://localhost:11434/v1").unwrap().as_deref(), Some("http://localhost:11434/v1"));
+        for bad in [
+            "http://example.com/v1",
+            "ftp://x/v1",
+            "openrouter.ai/api/v1",
+            "https://",
+            "https://a b/v1",
+            "https://x/v1?k=1",
+        ] {
+            assert!(normalize_base(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_key_shape("sk-or-v1-0123456789abcdef", true).is_ok());
+        assert!(check_key_shape("LLM|123456789|abcdefghij_klm", true).is_ok());
+        assert!(check_key_shape("sk-abc def ghijklmnopqrstuv", true).is_err());
+        assert!(check_key_shape("a b", true).is_err());
+        assert!(check_key_shape("ollama", true).is_err(), "too short to be a key");
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let lock = Mutex::new(());
+        set_api_key(&store, &lock, "sk-or-v1-0123456789abcdef", Some("https://openrouter.ai/api/v1")).unwrap();
+        assert_eq!(store.load().api_base.as_deref(), Some("https://openrouter.ai/api/v1"));
+        set_api_key(&store, &lock, "sk-test0123456789abcdefghij", None).unwrap();
+        assert_eq!(store.load().api_base, None, "a new key resets the address");
+        set_api_key(&store, &lock, "sk-or-v1-0123456789abcdef", Some("https://openrouter.ai/api/v1")).unwrap();
+        clear_api_key(&store, &lock).unwrap();
+        assert_eq!(store.load().api_base, None);
     }
 
     #[test]

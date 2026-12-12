@@ -37,6 +37,8 @@ export const builder = $state({
   ready: false,
   auth: "signedOut", // "signedOut" | "signedIn" | "noPlan" (plan use not allowed) | "expired"
   email: null,
+  method: null, // "chatgpt" | "apiKey" while signed in
+  provider: null, // host of a non-OpenAI key, e.g. "openrouter.ai"
   welcomed: true, // the "You're using your ChatGPT plan" notice was dismissed
   signingIn: null, // the sign-in URL ("" until it is known) while the browser is open
   models: [], // [{ id, name }]
@@ -312,6 +314,8 @@ async function refreshAccount() {
   if (!s) return;
   builder.auth = s.state;
   builder.email = s.email;
+  builder.method = s.method ?? null;
+  builder.provider = s.provider ?? null;
   builder.welcomed = s.welcomed;
   builder.signingIn = s.signingIn ? (builder.signingIn ?? "") : null;
   if (s.running && !builder.working) {
@@ -429,6 +433,25 @@ export async function signIn(fresh = false) {
 export async function cancelSignIn() {
   builder.signingIn = null;
   await guard(agent.cancelLogin);
+}
+
+/** Use an API key for Builder (OpenAI's, or another provider's at `baseUrl`). Resolves to an error message, or null when it was accepted. */
+export async function useApiKey(key, baseUrl = "") {
+  try {
+    await agent.setApiKey(key.trim(), baseUrl);
+  } catch (e) {
+    return String(e?.message ?? e);
+  }
+  builder.models = [];
+  await refreshAccount();
+  return null;
+}
+
+export async function removeApiKey() {
+  cancelRecording();
+  await guard(agent.clearApiKey);
+  builder.models = [];
+  await refreshAccount();
 }
 
 export async function signOut() {

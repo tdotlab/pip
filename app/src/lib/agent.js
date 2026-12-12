@@ -25,6 +25,9 @@ const real = {
   login: (fresh = false) => invoke("builder_login", { fresh }),
   cancelLogin: () => invoke("builder_cancel_login"),
   logout: () => invoke("builder_logout"),
+  /** Check an API key with its provider and keep it. `baseUrl` is the provider's address, empty for OpenAI. Rejects with why it was refused. */
+  setApiKey: (key, baseUrl = "") => invoke("builder_set_api_key", { key, baseUrl: baseUrl || null }),
+  clearApiKey: () => invoke("builder_clear_api_key"),
   welcomed: () => invoke("builder_welcomed"),
   /** [{ id, name }] in OpenAI's order. */
   listModels: () => invoke("builder_models"),
@@ -39,4 +42,4 @@ const real = {
 
 const api = inApp ? real : mock;
 
-export const { on, status, login, cancelLogin, logout, welcomed, listModels, listThreads, readThread, send, stop } = api;
+export const { on, status, login, cancelLogin, logout, setApiKey, clearApiKey, welcomed, listModels, listThreads, readThread, send, stop } = api;

@@ -228,6 +228,24 @@ Verified after audit hardening, 2026-12-07:
   bundle (`ort-wasm-simd-threaded.asyncify-*.wasm` at ~26.86 MB + `.mjs` glue,
   no duplicate variants).
 
+### Builder on an API key, unverified
+
+Added 2026-12-12: offline tests cover the key's shape check, storage, use in
+place of the sign-in, the provider address check, the OpenAI model listing, and
+the Chat Completions translation (history to messages, streamed text and split
+tool calls back to items, errors, model listings). The browser preview runs the
+picker on the mock. Not tried against any real service:
+
+- An OpenAI key on the Responses API: the request uses a `namespace` tool and
+  `web_search`; a model that rejects either should drop it (`unsupported_parameter`
+  is treated like the plan route's unsupported capability), tested offline only.
+- OpenRouter (`https://openrouter.ai/api/v1`) and Meta's Llama API
+  (`https://api.llama.com/compat/v1`) over Chat Completions. Tool calling
+  quality varies by model (Llama API tool calls have had reported problems), and
+  a model that cannot call tools can read the pack but not change it.
+- No retry or degrade path on Chat Completions beyond the shared backoff; a
+  provider with no `/models` list is refused when the key is saved.
+
 ### Builder, unverified against OpenAI
 
 Built from OpenAI's "Sign in with ChatGPT" documentation. None of it has run

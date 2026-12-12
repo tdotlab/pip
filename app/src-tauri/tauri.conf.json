@@ -18,7 +18,7 @@
         "height": 860,
         "minWidth": 900,
         "minHeight": 600,
-        "backgroundColor": "#161616"
+        "backgroundColor": "#171410"
       }
     ],
     "security": {
@@ -38,7 +38,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -207,7 +207,9 @@ impl ApiError {
         match c {
             "subscription_sharing_usage_limit_exceeded" => Kind::UsageLimit,
             "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => Kind::Retry,
-            "subscription_sharing_unsupported_capability" => Kind::Unsupported,
+            "subscription_sharing_unsupported_capability" | "unsupported_parameter" | "unsupported_value" => {
+                Kind::Unsupported
+            }
             "subscription_sharing_invalid_user" => Kind::Reauth,
             "subscription_sharing_user_not_eligible"
             | "subscription_sharing_route_not_supported"
@@ -457,7 +459,51 @@ pub fn models(agent: &ureq::Agent, api: &str, token: &str) -> Result<Vec<Model>,
     Ok(parse_models(&v))
 }
 
+/// A listing from the plain API (`{data: [{id, created}]}`): the chat models,
+/// newest first, without dated snapshots and the audio, image, search and
+/// embedding families.
+fn parse_api_models(v: &Value) -> Vec<Model> {
+    const NOT_CHAT: [&str; 12] = [
+        "audio",
+        "realtime",
+        "transcribe",
+        "tts",
+        "image",
+        "search",
+        "embedding",
+        "moderation",
+        "instruct",
+        "whisper",
+        "dall-e",
+        "davinci",
+    ];
+    let dated = |id: &str| {
+        let b = id.as_bytes();
+        b.len() > 11
+            && b[b.len() - 11] == b'-'
+            && b[b.len() - 3] == b'-'
+            && b[b.len() - 6] == b'-'
+            && id[id.len() - 10..].bytes().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    };
+    let mut found: Vec<(i64, String)> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m["created"].as_i64().unwrap_or(0), m["id"].as_str()?.to_string())))
+        .filter(|(_, id)| {
+            let chat =
+                id.starts_with("gpt-") || (id.starts_with('o') && id[1..].starts_with(|c: char| c.is_ascii_digit()));
+            chat && !NOT_CHAT.iter().any(|n| id.contains(n)) && !dated(id)
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, id)| Model { name: id.clone(), id }).collect()
+}
+
 pub fn parse_models(v: &Value) -> Vec<Model> {
+    if v["data"].is_array() {
+        return parse_api_models(v);
+    }
     v["models"]
         .as_array()
         .into_iter()
@@ -576,6 +622,31 @@ mod tests {
         assert_eq!(h["namespace"], "pip");
         assert!(h.get("status").is_none());
         assert!(for_history(&json!({"type": "web_search_call", "id": "ws_1"})).is_none());
+    }
+
+    #[test]
+    fn api_models_are_the_chat_ones_newest_first() {
+        let v = json!({"data": [
+            {"id": "text-embedding-3-small", "created": 5},
+            {"id": "gpt-5", "created": 100},
+            {"id": "gpt-5-2025-08-07", "created": 100},
+            {"id": "gpt-5-mini", "created": 90},
+            {"id": "gpt-4o-audio-preview", "created": 80},
+            {"id": "o3", "created": 120},
+            {"id": "whisper-1", "created": 1},
+            {"id": "omni-moderation-latest", "created": 2},
+        ]});
+        let ids: Vec<String> = parse_models(&v).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["o3", "gpt-5", "gpt-5-mini"]);
+    }
+
+    #[test]
+    fn plain_api_parameter_errors_degrade_like_the_plan_route() {
+        let e = ApiError::parse(
+            400,
+            r#"{"error": {"message": "Unsupported parameter", "type": "invalid_request_error", "param": "include", "code": "unsupported_parameter"}}"#,
+        );
+        assert_eq!(e.kind(), Kind::Unsupported);
     }
 
     #[test]

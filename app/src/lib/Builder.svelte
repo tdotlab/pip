@@ -1,8 +1,9 @@
 <script>
   import { tick } from "svelte";
-  import { app, pack, builder, findPendingTurn, openThread, newThread, send, stop, signIn, cancelSignIn, signOut, welcomeSeen, remember, retryModels, openExternalUrl, EFFORTS, USAGE_URL } from "./state.svelte.js";
+  import { app, pack, builder, findPendingTurn, openThread, newThread, send, stop, signIn, cancelSignIn, signOut, removeApiKey, welcomeSeen, remember, retryModels, openExternalUrl, EFFORTS, USAGE_URL } from "./state.svelte.js";
   import { voice, startRecording, cancelRecording, stopAndTranscribe, clearVoiceError } from "./speech.svelte.js";
   import { effortLabel, maskEmail } from "./format.js";
+  import ApiKey from "./ApiKey.svelte";
   import Menu from "./Menu.svelte";
   import Proposal from "./Proposal.svelte";
   import Turn from "./Turn.svelte";
@@ -36,13 +37,17 @@
     ...builder.threads.map((t) => ({ label: t.preview || "Untitled chat", checked: t.id === builder.threadId, onselect: () => openThread(t.id) })),
   ]);
 
-  const accountItems = $derived([
-    { heading: maskEmail(builder.email) ?? "ChatGPT" },
-    { label: "Manage usage", hint: "Your ChatGPT plan's usage settings", onselect: manageUsage },
-    { label: "Use a different account", onselect: () => signIn(true) },
-    { separator: true },
-    { label: "Sign out", onselect: signOut },
-  ]);
+  const accountItems = $derived(
+    builder.method === "apiKey"
+      ? [{ heading: `${builder.provider ?? "OpenAI"} API key` }, { label: "Remove key", onselect: removeApiKey }]
+      : [
+          { heading: maskEmail(builder.email) ?? "ChatGPT" },
+          { label: "Manage usage", hint: "Your ChatGPT plan's usage settings", onselect: manageUsage },
+          { label: "Use a different account", onselect: () => signIn(true) },
+          { separator: true },
+          { label: "Sign out", onselect: signOut },
+        ],
+  );
 
   const modelItems = $derived(
     builder.models.map((m) => ({
@@ -255,6 +260,7 @@
         {/if}
       {:else}
         <button class="btn primary big" onclick={() => signIn(false)}>Continue with ChatGPT</button>
+        <div class="keyslot"><ApiKey /></div>
       {/if}
       <p class="weak fine">Pip opens your browser for this and never sees your password. You can build and install lists without Builder.</p>
     </div>
@@ -386,8 +392,12 @@
       {/if}
     </form>
     <div class="plan">
-      <span>Using ChatGPT plan</span>
-      <button class="linkish" onclick={manageUsage}>Manage usage</button>
+      {#if builder.method === "apiKey"}
+        <span>Using your {builder.provider ?? "OpenAI"} API key</span>
+      {:else}
+        <span>Using ChatGPT plan</span>
+        <button class="linkish" onclick={manageUsage}>Manage usage</button>
+      {/if}
     </div>
   {/if}
 
@@ -425,6 +435,7 @@
   .signin p { margin: 0 0 10px; }
   .signin .lead { color: var(--strong); font-size: 15.5px; line-height: 1.45; }
   .big { height: 36px; padding: 0 16px; margin-top: 8px; font-size: 15px; }
+  .keyslot { margin-top: 16px; }
   .fine { font-size: 12.5px; margin-top: 18px !important; }
   .waiting { display: flex; align-items: center; gap: 10px; margin-top: 8px; color: var(--strong); }
   .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }

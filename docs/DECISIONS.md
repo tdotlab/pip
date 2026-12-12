@@ -186,3 +186,22 @@ fallback) for `.7z`/`.rar`, avoiding full-archive extraction on untrusted files.
 ships only `ort-wasm-simd-threaded.asyncify` (referenced via static Vite `?url`
 import plus its `.mjs` glue in `dist/ort/`), trimming unused JSEP/basic variants
 and duplicate `.wasm` copies from the desktop bundle.
+
+**Builder takes an API key as well as a ChatGPT sign-in, and the key can be
+another provider's.** A key is stored in the same DPAPI-encrypted file as the
+sign-in (`api_key`, a type that never prints) and `access_token` returns it
+first, with no refresh. With no address it is an OpenAI key on the Responses
+API. With an address (`api_base`: OpenRouter, Meta's Llama API, a local server,
+anything https or on this computer) Builder speaks Chat Completions instead:
+`builder/chat.rs` turns the Responses-shaped history into `chat/completions`
+messages and the streamed reply back into the same items, so the agent loop is
+unchanged. Reasoning, hosted web search and the tool namespace are
+Responses-only and are left out there. The key shape check is loose for other
+providers (their keys vary); the real check is the model-list request. A key is checked against
+`GET /v1/models` before it is kept; a fresh ChatGPT sign-in clears it, and
+removing it brings a saved sign-in back. The model list from the plain OpenAI API is
+filtered to chat models (no dated snapshots, audio, image, search or embedding
+families); other providers' lists are used as given, minus models that say
+they cannot call tools. There is no device-code ("enter this 9-digit code") sign-in: OpenAI's
+documented flow for open-source apps is browser plus a loopback callback only,
+and the code flow Codex CLI offers belongs to Codex's own client.

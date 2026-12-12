@@ -33,6 +33,8 @@ pub fn run() {
             builder::builder_login,
             builder::builder_cancel_login,
             builder::builder_logout,
+            builder::builder_set_api_key,
+            builder::builder_clear_api_key,
             builder::builder_welcomed,
             builder::builder_models,
             builder::builder_threads,

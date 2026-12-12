@@ -1,7 +1,8 @@
 <script>
-  import { app, builder, signIn, cancelSignIn, signOut, chooseInstance, refreshNexus, openFolder, openExternalUrl, USAGE_URL } from "./state.svelte.js";
+  import { app, builder, signIn, cancelSignIn, signOut, chooseInstance, refreshNexus, openFolder, openExternalUrl, USAGE_URL, removeApiKey } from "./state.svelte.js";
   import { voice, VOICE_MODELS, setVoiceModel } from "./speech.svelte.js";
   import { effortLabel, maskEmail, shortPath } from "./format.js";
+  import ApiKey from "./ApiKey.svelte";
   import Menu from "./Menu.svelte";
 
   const s = $derived(app.setup);
@@ -107,9 +108,12 @@
           {/if}
         </div>
         <dl>
-          <dt>ChatGPT account</dt>
+          <dt>{builder.method === "apiKey" ? `${builder.provider ?? "OpenAI"} API key` : "ChatGPT account"}</dt>
           <dd>
-            {#if builder.auth === "signedIn"}
+            {#if builder.auth === "signedIn" && builder.method === "apiKey"}
+              <span class="ok">In use</span> <span class="weak">billed to your {builder.provider ?? "OpenAI"} account</span>
+              <button class="btn small quiet" onclick={removeApiKey}>Remove key</button>
+            {:else if builder.auth === "signedIn"}
               <span class="ok">Signed in</span> {#if builder.email}<span class="weak">as {maskEmail(builder.email)}</span>{/if}
               <button class="btn small quiet" onclick={() => openExternalUrl(USAGE_URL)}>Manage usage</button>
               <button class="btn small quiet" onclick={signOut}>Sign out</button>
@@ -123,6 +127,7 @@
               {/if}
               <button class="btn small" onclick={() => signIn(false)}>Continue with ChatGPT</button>
               {#if builder.auth === "noPlan"}<button class="btn small quiet" onclick={signOut}>Sign out</button>{/if}
+              <div class="keyinline"><ApiKey /></div>
             {/if}
           </dd>
           {#if builder.auth === "signedIn" && builder.model}
@@ -189,6 +194,7 @@
   .path { font: 12px var(--mono); color: var(--text); word-break: break-all; }
   .ok { color: var(--ok); }
   .todo { color: var(--accent); }
+  .keyinline { margin-top: 8px; }
   .note { max-width: 60ch; line-height: 1.5; }
 
   .voicecfg { flex-direction: column; align-items: flex-start; gap: 6px; }

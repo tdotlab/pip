@@ -12,6 +12,7 @@
 
 pub mod agent;
 pub mod auth;
+pub mod chat;
 pub mod responses;
 pub mod tools;
 
@@ -130,6 +131,10 @@ pub struct Status {
     /// "signedOut", "signedIn", "noPlan" (signed in without plan use) or
     /// "expired" (sign in again).
     state: &'static str,
+    /// While signed in: "chatgpt" or "apiKey".
+    method: Option<&'static str>,
+    /// With a key for another provider: its host, such as "openrouter.ai".
+    provider: Option<String>,
     email: Option<String>,
     name: Option<String>,
     /// The person has seen the "You're using your ChatGPT plan" notice.
@@ -144,17 +149,29 @@ pub fn builder_status(state: State<'_, Builder>) -> Status {
     let b = &state.0;
     let saved = b.store.load();
     let account = saved.active();
-    let state_name = match account.map(|a| a.tokens.as_ref()) {
-        None => "signedOut",
-        Some(None) => "expired",
-        Some(Some(t)) if !t.plan_enabled() => "noPlan",
-        Some(Some(_)) => "signedIn",
+    let keyed = saved.api_key.is_some();
+    let state_name = if keyed {
+        "signedIn"
+    } else {
+        match account.map(|a| a.tokens.as_ref()) {
+            None => "signedOut",
+            Some(None) => "expired",
+            Some(Some(t)) if !t.plan_enabled() => "noPlan",
+            Some(Some(_)) => "signedIn",
+        }
     };
     Status {
         state: state_name,
-        email: account.and_then(|a| a.email.clone()),
-        name: account.and_then(|a| a.name.clone()),
-        welcomed: saved.welcomed,
+        method: match (keyed, state_name) {
+            (true, _) => Some("apiKey"),
+            (false, "signedIn") => Some("chatgpt"),
+            _ => None,
+        },
+        provider: saved.api_base.as_deref().filter(|_| keyed).map(host_of),
+        email: if keyed { None } else { account.and_then(|a| a.email.clone()) },
+        name: if keyed { None } else { account.and_then(|a| a.name.clone()) },
+        // The plan notice has nothing to say about a key.
+        welcomed: saved.welcomed || keyed,
         signing_in: b.login.lock().unwrap().is_some(),
         running: b.turn.lock().unwrap().as_ref().map(|r| json!({"threadId": r.thread, "turnId": r.turn})),
     }
@@ -216,6 +233,57 @@ pub async fn builder_login(app: AppHandle, state: State<'_, Builder>, fresh: Opt
     Ok(url)
 }
 
+/// Use an OpenAI API key for Builder instead of a ChatGPT plan. The key is
+/// checked against the API first and kept only when OpenAI accepts it.
+#[tauri::command]
+pub async fn builder_set_api_key(
+    app: AppHandle,
+    state: State<'_, Builder>,
+    key: String,
+    base_url: Option<String>,
+) -> Result<(), String> {
+    let b = state.0.clone();
+    blocking({
+        let b = b.clone();
+        move || {
+            let base = auth::normalize_base(base_url.as_deref().unwrap_or(""))?;
+            let key = auth::check_key_shape(&key, base.is_some())?.to_string();
+            let who = base.as_deref().map_or("OpenAI".to_string(), host_of);
+            let found = match &base {
+                None => responses::models(&auth::agent(), &b.ep.api, &key),
+                Some(base) => chat::models(&auth::agent(), base, &key),
+            };
+            match found {
+                Ok(_) => {}
+                Err(Failure::Api(e)) if e.status == 401 => {
+                    anyhow::bail!("{who} didn't accept that key. Check it and try again.")
+                }
+                Err(Failure::Api(e)) if e.status == 403 => {
+                    anyhow::bail!("That key isn't allowed to list models. Give it read access to Models, or use an unrestricted key.")
+                }
+                Err(f) => anyhow::bail!(f.message()),
+            }
+            auth::set_api_key(&b.store, &b.lock, &key, base.as_deref())
+        }
+    })
+    .await?;
+    *b.features.lock().unwrap() = Features::default();
+    notify(&app, "account/updated", json!({}));
+    Ok(())
+}
+
+/// Forget the API key (a saved ChatGPT sign-in, if any, is used again).
+#[tauri::command]
+pub async fn builder_clear_api_key(app: AppHandle, state: State<'_, Builder>) -> Result<(), String> {
+    let b = state.0.clone();
+    if let Some(r) = b.turn.lock().unwrap().as_ref() {
+        r.cancel.store(true, Ordering::Relaxed);
+    }
+    blocking(move || auth::clear_api_key(&b.store, &b.lock)).await?;
+    notify(&app, "account/updated", json!({}));
+    Ok(())
+}
+
 #[tauri::command]
 pub fn builder_cancel_login(state: State<'_, Builder>) {
     if let Some(c) = state.0.login.lock().unwrap().take() {
@@ -258,7 +326,22 @@ fn token(b: &Inner, force: bool) -> Result<String, Failure> {
     })
 }
 
-/// The models this ChatGPT account may use with Pip, in OpenAI's order.
+/// Where requests go, and whether that speaks Chat Completions (a key for a
+/// provider other than OpenAI) instead of the Responses API.
+fn route(b: &Inner) -> (String, bool) {
+    match b.store.load() {
+        s if s.api_key.is_some() && s.api_base.is_some() => (s.api_base.unwrap_or_default(), true),
+        _ => (b.ep.api.clone(), false),
+    }
+}
+
+/// A provider's address as a short name: `https://openrouter.ai/api/v1` is `openrouter.ai`.
+fn host_of(base: &str) -> String {
+    let rest = base.split("://").nth(1).unwrap_or(base);
+    rest.split('/').next().unwrap_or(rest).to_string()
+}
+
+/// The models this account or key may use with Pip, in the provider's order.
 #[tauri::command]
 pub async fn builder_models(state: State<'_, Builder>) -> Result<Vec<responses::Model>, String> {
     let b = state.0.clone();
@@ -266,7 +349,11 @@ pub async fn builder_models(state: State<'_, Builder>) -> Result<Vec<responses::
         let agent = auth::agent();
         let mut force = false;
         loop {
-            match responses::models(&agent, &b.ep.api, &token(&b, force).map_err(|f| anyhow!(f.message()))?) {
+            let (api, chat) = route(&b);
+            let token = token(&b, force).map_err(|f| anyhow!(f.message()))?;
+            let listed =
+                if chat { chat::models(&agent, &api, &token) } else { responses::models(&agent, &api, &token) };
+            match listed {
                 Err(Failure::Api(e)) if e.kind() == Kind::Reauth && !force => force = true,
                 r => return r.map_err(|f| anyhow!(f.message())),
             }
@@ -476,24 +563,25 @@ impl agent::Model for Live {
         loop {
             let token = token(&self.b, std::mem::take(&mut force))?;
             let features = self.b.features.lock().unwrap().clone();
-            let body = responses::body(
-                &responses::Request {
-                    model: &self.model,
-                    effort: self.effort.as_deref(),
-                    instructions: &self.instructions,
-                    input,
-                    tools: &self.tools,
-                },
-                &features,
-            );
+            let (api, via_chat) = route(&self.b);
+            let request = responses::Request {
+                model: &self.model,
+                effort: self.effort.as_deref(),
+                instructions: &self.instructions,
+                input,
+                tools: &self.tools,
+            };
+            let body = if via_chat { chat::body(&request) } else { responses::body(&request, &features) };
             let (tx, rx) = mpsc::channel();
-            let api = self.b.ep.api.clone();
             let stop = self.cancel.clone();
             std::thread::spawn(move || {
                 let agent = responses::stream_agent();
-                let r = responses::send(&agent, &api, &token, &body, &mut |ev| {
-                    !stop.load(Ordering::Relaxed) && tx.send(Msg::Ev(ev)).is_ok()
-                });
+                let mut forward = |ev| !stop.load(Ordering::Relaxed) && tx.send(Msg::Ev(ev)).is_ok();
+                let r = if via_chat {
+                    chat::send(&agent, &api, &token, &body, &mut forward)
+                } else {
+                    responses::send(&agent, &api, &token, &body, &mut forward)
+                };
                 let _ = tx.send(Msg::Done(r));
             });
 

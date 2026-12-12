@@ -33,7 +33,7 @@ export async function login() {
   if (loginTimer) clearTimeout(loginTimer);
   loginTimer = setTimeout(() => {
     loginTimer = null;
-    account = { state: "signedIn", email: "you@example.com", name: "You", welcomed: false };
+    account = { state: "signedIn", method: "chatgpt", email: "you@example.com", name: "You", welcomed: false };
     emit("account/login/completed", { success: true, outcome: "signedIn", error: null });
     emit("account/updated", {});
   }, 1600);
@@ -53,6 +53,18 @@ export async function logout() {
   account = { state: "signedOut", email: null, name: null, welcomed: account.welcomed };
   emit("account/updated", {});
   return true;
+}
+
+export async function setApiKey(key, baseUrl = "") {
+  if (baseUrl ? key.length < 8 : !/^sk-[A-Za-z0-9_-]{16,}$/.test(key)) throw new Error("That doesn't look like an API key.");
+  const provider = baseUrl ? new URL(baseUrl).host : null;
+  account = { state: "signedIn", method: "apiKey", provider, email: null, name: null, welcomed: true };
+  emit("account/updated", {});
+}
+
+export async function clearApiKey() {
+  account = { state: "signedOut", method: null, email: null, name: null, welcomed: account.welcomed };
+  emit("account/updated", {});
 }
 
 export async function welcomed() {
