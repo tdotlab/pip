@@ -122,11 +122,11 @@ export async function markStep(name, done) {
  * { phase: "plan" | "download" | "install", current, done, total }.
  * Resolves to { report, pack }.
  */
-export async function install(onProgress) {
+export async function install(onProgress, approval = null) {
   if (inApp) {
     const stop = await listen("install-progress", (e) => onProgress(e.payload));
     try {
-      return await invoke("install");
+      return await invoke("install", { approval });
     } finally {
       stop();
     }
@@ -156,6 +156,18 @@ export async function play() {
   if (inApp) return invoke("play");
 }
 
+/** Read-only inspection of any interrupted install journal, or null. */
+export async function pendingRecovery() {
+  if (inApp) return invoke("pending_recovery");
+  return null;
+}
+
+/** Explicitly recover an interrupted game-root journal after user confirmation. */
+export async function recoverPending(confirm, identity) {
+  if (inApp) return invoke("recover_pending", { confirm: Boolean(confirm), identity });
+  return null;
+}
+
 export async function openFolder(which) {
   if (inApp && which) return invoke("open_folder", { which });
 }
@@ -177,6 +189,7 @@ let mockProposal = {
   revision: "prop_mock:mock",
   threadId: "thr_visuals",
   packChanges: [],
+  removedMods: [],
   ...proposalVisuals,
   canAccept: true,
   corrupt: false,

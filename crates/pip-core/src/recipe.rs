@@ -131,6 +131,29 @@ impl ModEntry {
     }
 }
 
+fn is_numeric_ipv4_label(part: &str) -> bool {
+    if part.is_empty() {
+        return false;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        part.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+fn looks_like_noncanonical_ipv4(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 || !parts.iter().all(|p| is_numeric_ipv4_label(p)) {
+        return false;
+    }
+    // Canonical IPv4 has 4 decimal octets with no leading zeros (other than "0") and parses as Ipv4Addr.
+    let canonical = parts.len() == 4
+        && parts.iter().all(|p| !p.starts_with("0x") && !p.starts_with("0X") && (p.len() == 1 || !p.starts_with('0')))
+        && host.parse::<std::net::Ipv4Addr>().is_ok();
+    !canonical
+}
+
 /// Check a download or recipe URL: must be HTTPS with a non-empty host,
 /// no embedded credentials, and no localhost/loopback/private/link-local IP.
 pub fn validate_url(url: &str) -> Result<()> {
@@ -139,16 +162,42 @@ pub fn validate_url(url: &str) -> Result<()> {
         bail!("URL contains whitespace or control characters: {url}");
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains(['@', '\\']) {
         bail!("URL has an invalid host: {url}");
     }
-    let host = if let Some(inner) = authority.strip_prefix('[') {
-        inner.split(']').next().unwrap_or("")
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((h, after)) = inner.split_once(']') else {
+            bail!("URL has an invalid IPv6 host: {url}");
+        };
+        if h.contains('%') || h.parse::<std::net::Ipv6Addr>().is_err() {
+            bail!("URL has an invalid IPv6 host: {url}");
+        }
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            bail!("URL has an invalid host: {url}");
+        };
+        (h, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if p.contains(':') {
+            bail!("URL has an invalid host: {url}");
+        }
+        (h, Some(p))
     } else {
-        authority.split(':').next().unwrap_or("")
+        (authority, None)
     };
-    let lower = host.to_ascii_lowercase();
+    if let Some(p) = port
+        && p.parse::<u16>().is_err()
+    {
+        bail!("URL has an invalid port: {url}");
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
     if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+        bail!("URL host \"{host}\" is not allowed");
+    }
+    if looks_like_noncanonical_ipv4(&lower) {
         bail!("URL host \"{host}\" is not allowed");
     }
     if let Ok(ip) = lower.parse::<std::net::IpAddr>()
@@ -505,6 +554,26 @@ mod tests {
         assert!(validate_url("https://localhost/mod.zip").is_err());
         assert!(validate_url("https://192.168.1.5/mod.zip").is_err());
         assert!(validate_url("https://[::1]/mod.zip").is_err());
+    }
+
+    #[test]
+    fn validate_url_blocks_trailing_dot_and_noncanonical_ips() {
+        for bad in [
+            "https://localhost./mod.zip",
+            "https://sub.localhost./mod.zip",
+            "https://printer.local./mod.zip",
+            "https://127.1/mod.zip",
+            "https://2130706433/mod.zip",
+            "https://0x7f000001/mod.zip",
+            "https://0177.0.0.1/mod.zip",
+            "https://[fe80::1%25eth0]/mod.zip",
+            "https://[::1/mod.zip",
+            "https://example.com:notaport/mod.zip",
+        ] {
+            assert!(validate_url(bad).is_err(), "accepted unsafe URL: {bad}");
+        }
+        assert!(validate_url("https://1.1.1.1:443/mod.zip").is_ok());
+        assert!(validate_url("https://[2606:4700:4700::1111]:443/mod.zip").is_ok());
     }
 
     #[test]

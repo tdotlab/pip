@@ -5,6 +5,7 @@
 import * as backend from "./backend.js";
 import * as agent from "./agent.js";
 import { cancelRecording } from "./speech.svelte.js";
+import { buildListRows, createAccountSync } from "./stateHelpers.js";
 
 export const app = $state({
   tab: "mods",
@@ -15,6 +16,13 @@ export const app = $state({
   nexus: null, // { connected, via, name, premium, error }
   packs: [],
   error: null, // the last thing that failed, shown until dismissed
+  pendingRecovery: null, // { kind, modName, recoverable, created, overwritten, removed, conflicts, message }
+  confirmingRecovery: false,
+  recovering: false,
+  recoveryNotice: null, // verified recovery outcome message
+  recoveryError: null,
+  confirmingReplacement: false,
+  replacementContext: null,
   plugins: null, // the load order and its check (see backend.plugins)
   checking: false, // a load-order check or fix is running
 });
@@ -39,6 +47,7 @@ export const builder = $state({
   email: null,
   method: null, // "chatgpt" | "apiKey" while signed in
   provider: null, // host of a non-OpenAI key, e.g. "openrouter.ai"
+  credentialId: null, // non-secret fingerprint of active key/base path or account
   welcomed: true, // the "You're using your ChatGPT plan" notice was dismissed
   signingIn: null, // the sign-in URL ("" until it is known) while the browser is open
   models: [], // [{ id, name }]
@@ -88,8 +97,61 @@ export async function loadAll() {
   }
   if (packs.status === "fulfilled") app.packs = packs.value;
   else app.error ??= String(packs.reason?.message ?? packs.reason);
+  await refreshPendingRecovery();
   refreshNexus();
   refreshPlugins();
+}
+
+let recoveryInspection = 0;
+export async function refreshPendingRecovery() {
+  const inspection = ++recoveryInspection;
+  app.confirmingRecovery = false;
+  try {
+    const pending = (await backend.pendingRecovery()) ?? null;
+    if (inspection !== recoveryInspection) return false;
+    app.pendingRecovery = pending;
+    app.recoveryError = null;
+    return true;
+  } catch (e) {
+    if (inspection !== recoveryInspection) return false;
+    app.pendingRecovery = null;
+    app.recoveryError = String(e?.message ?? e);
+    return false;
+  }
+}
+
+export async function reviewPendingRecovery() {
+  if (await refreshPendingRecovery() && app.pendingRecovery?.recoverable && app.pendingRecovery.identity) {
+    app.confirmingRecovery = true;
+  }
+}
+
+export function cancelPendingRecovery() {
+  app.confirmingRecovery = false;
+}
+
+export async function confirmPendingRecovery() {
+  if (app.recovering || !app.confirmingRecovery || !app.pendingRecovery?.recoverable) return;
+  app.recovering = true;
+  try {
+    const rep = await backend.recoverPending(true, app.pendingRecovery.identity);
+    app.confirmingRecovery = false;
+    app.pendingRecovery = null;
+    app.error = null;
+    if (rep) {
+      const parts = [];
+      if (rep.restored?.length) parts.push(`restored ${rep.restored.length} file(s)`);
+      if (rep.removed?.length) parts.push(`removed ${rep.removed.length} newly created file(s)`);
+      app.recoveryNotice = `Recovered interrupted install of ${rep.modName}${parts.length ? ` (${parts.join(", ")})` : ""} and verified on-disk state.`;
+    }
+    await loadAll();
+  } catch (e) {
+    app.confirmingRecovery = false;
+    app.error = String(e?.message ?? e);
+    await refreshPendingRecovery();
+  } finally {
+    app.recovering = false;
+  }
 }
 
 function applyPlugins(v) {
@@ -147,6 +209,7 @@ export async function chooseInstance(name) {
   const s = await guard(() => backend.chooseInstance(name));
   if (!s) return;
   applySetup(s);
+  refreshPendingRecovery();
   refreshPlugins();
   await reloadPack();
 }
@@ -183,28 +246,7 @@ export function selectMod(name) {
 
 /** Rows for the mod list: the pack with Builder's pending changes threaded in. */
 export function listRows() {
-  const rows = pack.mods.map((m) => ({ mod: m, change: null }));
-  const prop = pack.proposal;
-  if (!prop) return rows;
-  for (const name of prop.removes) {
-    const r = rows.find((x) => x.mod.name === name);
-    if (r) r.change = "remove";
-  }
-  for (const c of prop.changes) {
-    const r = rows.find((x) => x.mod.name === c.name);
-    if (r) r.change = "change";
-  }
-  for (const a of prop.adds) {
-    // Already in the list when the pack was reloaded after Builder's edit.
-    const there = rows.find((x) => x.mod.name === a.mod.name);
-    if (there) {
-      there.change = "add";
-      continue;
-    }
-    const at = a.after == null ? -1 : rows.findIndex((x) => x.mod.name === a.after);
-    rows.splice(a.after != null && at < 0 ? rows.length : at + 1, 0, { mod: a.mod, change: "add" });
-  }
-  return rows;
+  return buildListRows(pack.mods, pack.proposal);
 }
 
 /** Changing the list while Builder's edit waits would mix the two. */
@@ -236,18 +278,51 @@ export async function markStep(mod, done) {
 
 /** Plan if needed, then download and install, with progress from the shell. */
 export async function install() {
+  cancelReplaceFolders();
+  return runInstall(null);
+}
+
+async function runInstall(approval) {
   if (pack.installing || blockedByProposal()) return;
+  const context = { recipePath: pack.path, instancePath: app.setup?.mo2?.path };
   pack.installing = { phase: "plan", current: "", done: 0, total: 0 };
-  const r = await guard(() => backend.install((p) => (pack.installing = p)));
+  let r;
+  try {
+    r = await backend.install((p) => (pack.installing = p), approval);
+  } catch (e) {
+    app.error = String(e?.message ?? e);
+    if (!approval && app.error.includes("--replace-foreign") && context.recipePath && context.instancePath &&
+        pack.path === context.recipePath && app.setup?.mo2?.path === context.instancePath) {
+      app.replacementContext = context;
+      app.confirmingReplacement = true;
+    }
+  }
   pack.installing = null;
   if (r) {
+    app.error = null;
     pack.report = r.report;
     applyPack(r.pack);
   } else {
     await reloadPack();
   }
+  refreshPendingRecovery();
   refreshSetup();
   refreshPlugins();
+}
+
+export function cancelReplaceFolders() {
+  app.confirmingReplacement = false;
+  app.replacementContext = null;
+}
+
+export async function confirmReplaceFolders() {
+  const context = app.replacementContext;
+  cancelReplaceFolders();
+  if (!context || pack.path !== context.recipePath || app.setup?.mo2?.path !== context.instancePath) {
+    app.error = "Pack or instance changed; start installation again before approving replacement.";
+    return;
+  }
+  await runInstall(context);
 }
 
 export async function play() {
@@ -308,34 +383,21 @@ function startProposalWatcher() {
   window.addEventListener("focus", sync);
 }
 
-/** Read the sign-in state; load the models the first time it is usable. */
-async function refreshAccount() {
-  const s = await guard(agent.status);
-  if (!s) return;
-  builder.auth = s.state;
-  builder.email = s.email;
-  builder.method = s.method ?? null;
-  builder.provider = s.provider ?? null;
-  builder.welcomed = s.welcomed;
-  builder.signingIn = s.signingIn ? (builder.signingIn ?? "") : null;
-  if (s.running && !builder.working) {
+/** Read the sign-in state; load the models whenever the account/provider changes or none are loaded. */
+const accountSync = createAccountSync({
+  builder,
+  getStatus: () => guard(agent.status),
+  listModels: () => agent.listModels(),
+  pickModel,
+  onRunning: (running) => {
     // The window was reloaded during a turn: follow it.
-    builder.threadId = s.running.threadId;
-    ensureTurn(s.running.turnId);
-  }
-  if (builder.auth === "signedIn" && !builder.models.length) await loadModels();
-}
+    builder.threadId = running.threadId;
+    ensureTurn(running.turnId);
+  },
+});
 
-async function loadModels() {
-  try {
-    builder.models = await agent.listModels();
-    builder.modelError = null;
-  } catch (e) {
-    builder.models = [];
-    builder.modelError = String(e?.message ?? e);
-  }
-  pickModel();
-}
+const refreshAccount = accountSync.refreshAccount;
+const loadModels = accountSync.loadModels;
 
 export const retryModels = loadModels;
 
@@ -537,6 +599,10 @@ function onMessage(msg) {
   const p = msg.params ?? {};
   if (msg.method === "account/login/completed") {
     builder.signingIn = null;
+    if (p.success) {
+      builder.models = [];
+      builder.model = null;
+    }
     if (p.outcome === "noPlan") app.error = "You signed in, but Pip was not allowed to use your ChatGPT plan. Sign in again and allow it.";
     else if (!p.success && p.error) app.error = `Sign-in failed: ${p.error}`;
     return;

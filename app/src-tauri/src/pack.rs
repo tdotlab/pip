@@ -386,49 +386,139 @@ pub struct InstallResult {
     pack: PackView,
 }
 
+fn load_fresh_lock(recipe_path: &Path) -> Option<Lock> {
+    let lp = lock::lock_path(recipe_path);
+    if !lp.is_file() {
+        return None;
+    }
+    let lock = Lock::load(&lp).ok()?;
+    lock.is_stale(recipe_path).ok().is_some_and(|stale| !stale).then_some(lock)
+}
+
+fn ensure_instance_clean(inst: &Instance) -> Result<apply::State> {
+    apply::State::load(inst)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedRecovery {
+    #[serde(flatten)]
+    pending: apply::PendingRecovery,
+    identity: String,
+}
+
+fn recovery_identity(inst: &Instance) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let journal = inst.pip_dir().join("pending-mod-install.json");
+    let bytes = std::fs::read(&journal).with_context(|| format!("reading {}", journal.display()))?;
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(inst)?);
+    hash.update(bytes);
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn inspect_recovery_for(inst: &Instance) -> Result<Option<InspectedRecovery>> {
+    let path = inst.pip_dir().join("pending-mod-install.json");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let before = recovery_identity(inst)?;
+    let pending = apply::inspect_pending_install(inst)?.ok_or_else(|| anyhow!("recovery journal disappeared during inspection"))?;
+    let after = recovery_identity(inst)?;
+    if before != after {
+        bail!("recovery journal changed during inspection; review it again");
+    }
+    Ok(Some(InspectedRecovery { pending, identity: after }))
+}
+
+fn recover_pending_for(inst: &Instance, confirm: bool, identity: &str) -> Result<apply::RecoveryReport> {
+    if !confirm {
+        bail!("explicit user confirmation is required before recovering an interrupted installation");
+    }
+    if !cfg!(test)
+        && let Some(why) = mo2::check_busy()?
+    {
+        bail!("{why}.");
+    }
+    apply::recover_game_root_journal_checked(inst, identity)
+}
+
+/// Inspect any interrupted installation journal without changing anything on disk.
+#[tauri::command]
+pub async fn pending_recovery() -> Result<Option<InspectedRecovery>, String> {
+    blocking(|| {
+        let s = Settings::load();
+        let Ok(inst) = s.instance() else {
+            return Ok(None);
+        };
+        inspect_recovery_for(&inst)
+    })
+    .await
+}
+
+/// Explicitly recover an interrupted game-root installation after user confirmation.
+#[tauri::command]
+pub async fn recover_pending(state: State<'_, Builder>, confirm: bool, identity: String) -> Result<apply::RecoveryReport, String> {
+    let builder = state.inner().clone();
+    blocking(move || {
+        let _gate = builder.idle()?;
+        let s = Settings::load();
+        let inst = s.instance()?;
+        recover_pending_for(&inst, confirm, &identity)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplacementApproval {
+    recipe_path: PathBuf,
+    instance_path: PathBuf,
+}
+
+fn replacement_allowed(approval: Option<&ReplacementApproval>, recipe: &Path, inst: &Instance) -> Result<bool> {
+    let Some(approval) = approval else { return Ok(false) };
+    if approval.recipe_path != recipe || Some(approval.instance_path.as_path()) != inst.ini_path.parent() {
+        bail!("pack or instance changed since replacement was approved; start again");
+    }
+    Ok(true)
+}
+
 /// Plan (when the recipe changed since its lock), then download and install.
 #[tauri::command]
-pub async fn install(app: AppHandle, state: State<'_, Builder>) -> Result<InstallResult, String> {
+pub async fn install(app: AppHandle, state: State<'_, Builder>, approval: Option<ReplacementApproval>) -> Result<InstallResult, String> {
     let builder = state.inner().clone();
     blocking(move || {
         let _gate = builder.idle()?;
         let s = Settings::load();
         let path = s.current()?;
         let inst = s.instance()?;
+        // Fail closed on an interrupted mod swap before talking to Nexus or rewriting the lock.
+        let replace_foreign = replacement_allowed(approval.as_ref(), &path, &inst)?;
+        let state = ensure_instance_clean(&inst)?;
         // `apply` refuses too; asking first saves planning against Nexus.
         if let Some(why) = mo2::check_busy()? {
             bail!("{why}.");
         }
         let lp = lock::lock_path(&path);
-        let fresh = lp.is_file() && !Lock::load(&lp)?.is_stale(&path)?;
         let parsed = Recipe::load(&path)?;
-        let lock = if fresh {
-            Lock::load(&lp)?
-        } else {
-            let _ = app.emit("install-progress", Progress { phase: "plan", current: String::new(), done: 0, total: 0 });
-            let needs_plan_nexus = parsed.mods.iter().any(|m| m.nexus.is_some());
-            let (l, _) = if needs_plan_nexus {
-                let nexus = Nexus::from_config()?;
-                lock::plan(&path, &nexus).context("planning the pack against Nexus")?
-            } else {
-                lock::plan(&path, &Nexus::new("")).context("planning the pack")?
-            };
-            l.save(&lp)?;
-            l
+        let lock = match load_fresh_lock(&path) {
+            Some(l) => l,
+            None => {
+                let _ =
+                    app.emit("install-progress", Progress { phase: "plan", current: String::new(), done: 0, total: 0 });
+                let needs_plan_nexus = parsed.mods.iter().any(|m| m.enabled && m.nexus.is_some());
+                let (l, _) = if needs_plan_nexus {
+                    let nexus = Nexus::from_config()?;
+                    lock::plan(&path, &nexus).context("planning the pack against Nexus")?
+                } else {
+                    lock::plan(&path, &Nexus::new("")).context("planning the pack")?
+                };
+                l.save(&lp)?;
+                l
+            }
         };
-        let state = apply::State::load(&inst).unwrap_or_default();
-        let needs_fetch_nexus = lock.mods.iter().any(|m| {
-            if !m.enabled || m.target == Target::Manual {
-                return false;
-            }
-            let fp = m.fingerprint();
-            let up_to_date = state.mods.get(&m.name.to_lowercase()).is_some_and(|r| r.fingerprint == fp)
-                && (m.target == Target::GameRoot || inst.mods_dir.join(&m.name).is_dir());
-            if up_to_date {
-                return false;
-            }
-            m.files.iter().any(|f| f.file_id.is_some() && !apply::archive_cached(m, f, &inst))
-        });
+        let needs_fetch_nexus = apply::needs_nexus_fetch(&lock, &state, &inst, s.profile.as_deref(), false);
         let nexus = if needs_fetch_nexus { Nexus::from_config()? } else { Nexus::new("") };
         let total: u64 = lock
             .mods
@@ -446,7 +536,7 @@ pub async fn install(app: AppHandle, state: State<'_, Builder>) -> Result<Instal
             last: Cell::new(Instant::now()),
             current: Default::default(),
         };
-        let opts = Options { profile: s.profile.clone(), ..Default::default() };
+        let opts = Options { profile: s.profile.clone(), replace_foreign, ..Default::default() };
         let report = apply::apply(&lock, &inst, &remote, &opts, &|msg| {
             if let Some(name) = msg.strip_prefix("installing ") {
                 *remote.current.borrow_mut() = name.to_string();
@@ -470,6 +560,7 @@ pub async fn play(state: State<'_, Builder>) -> Result<(), String> {
         }
         let s = Settings::load();
         let inst = s.instance()?;
+        ensure_instance_clean(&inst)?;
         let setup = view::setup(&inst, s.profile.as_deref())?;
         let exe = setup.mo2.exe.ok_or_else(|| anyhow!("could not find ModOrganizer.exe for this instance"))?;
         let game = inst.game_path.clone().ok_or_else(|| anyhow!("the instance has no game folder"))?;
@@ -555,6 +646,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replacement_approval_is_bound_to_pack_and_instance() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("MO2");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ModOrganizer.ini"), "[General]\ngameName=New Vegas\n").unwrap();
+        let inst = Instance::open(&dir).unwrap();
+        let recipe = t.path().join("pack.toml");
+        let approval = ReplacementApproval { recipe_path: recipe.clone(), instance_path: dir.clone() };
+        assert!(!replacement_allowed(None, &recipe, &inst).unwrap());
+        assert!(replacement_allowed(Some(&approval), &recipe, &inst).unwrap());
+        assert!(replacement_allowed(Some(&approval), &t.path().join("other.toml"), &inst).is_err());
+        let other = ReplacementApproval { recipe_path: recipe.clone(), instance_path: t.path().join("other") };
+        assert!(replacement_allowed(Some(&other), &recipe, &inst).is_err());
+    }
+
+    #[test]
     fn packs_from_refuses_interrupted_swap_journal() {
         let t = tempfile::tempdir().unwrap();
         let inst_dir = t.path().join("MO2");
@@ -571,5 +678,84 @@ mod tests {
         };
         let err = format!("{:#}", packs_from(&settings).unwrap_err());
         assert!(err.contains("interrupted mod installation"), "{err}");
+    }
+
+    #[test]
+    fn corrupt_lock_is_treated_as_stale_instead_of_breaking_install() {
+        let t = tempfile::tempdir().unwrap();
+        let recipe = t.path().join("pack.toml");
+        std::fs::write(&recipe, "[pack]\nname = \"Pack\"\n").unwrap();
+        let lp = lock::lock_path(&recipe);
+        std::fs::write(&lp, "{truncated json").unwrap();
+        assert!(load_fresh_lock(&recipe).is_none());
+
+        std::fs::write(&lp, r#"{"format":99,"pack":"Pack","recipe_hash":"","created":"0","mods":[]}"#).unwrap();
+        assert!(load_fresh_lock(&recipe).is_none());
+    }
+
+    #[test]
+    fn install_and_play_preflight_refuse_interrupted_swap_journal() {
+        let t = tempfile::tempdir().unwrap();
+        let inst_dir = t.path().join("MO2");
+        std::fs::create_dir_all(inst_dir.join("pip")).unwrap();
+        std::fs::write(inst_dir.join("ModOrganizer.ini"), "[General]\ngameName=New Vegas\n").unwrap();
+        std::fs::write(inst_dir.join("pip/pending-mod-install.json"), "{}").unwrap();
+        let inst = Instance::open(&inst_dir).unwrap();
+        let err = format!("{:#}", ensure_instance_clean(&inst).unwrap_err());
+        assert!(err.contains("interrupted mod installation"), "{err}");
+    }
+
+    #[test]
+    fn inspected_recovery_includes_identity_bound_to_journal_and_instance() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("MO2");
+        std::fs::create_dir_all(dir.join("pip")).unwrap();
+        std::fs::write(dir.join("ModOrganizer.ini"), "[General]\ngameName=New Vegas\n").unwrap();
+        std::fs::write(dir.join("pip/pending-mod-install.json"), "{}").unwrap();
+        let inst = Instance::open(&dir).unwrap();
+        let pending = inspect_recovery_for(&inst).unwrap().unwrap();
+        let value = serde_json::to_value(pending).unwrap();
+        assert!(value.get("identity").is_some(), "inspection must provide an identity to confirm");
+    }
+
+    #[test]
+    fn recovery_rejects_changed_journal_or_instance_before_mutation() {
+        let t = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let dir = t.path().join(name);
+            std::fs::create_dir_all(dir.join("pip")).unwrap();
+            std::fs::write(dir.join("ModOrganizer.ini"), "[General]\ngameName=New Vegas\n").unwrap();
+            std::fs::write(dir.join("pip/pending-mod-install.json"), "{}").unwrap();
+            Instance::open(&dir).unwrap()
+        };
+        let a = make("A");
+        let b = make("B");
+        let identity = recovery_identity(&a).unwrap();
+        let err = format!("{:#}", recover_pending_for(&b, true, &identity).unwrap_err());
+        assert!(err.contains("changed"), "{err}");
+        std::fs::write(a.pip_dir().join("pending-mod-install.json"), "{ }").unwrap();
+        let err = format!("{:#}", recover_pending_for(&a, true, &identity).unwrap_err());
+        assert!(err.contains("changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(a.pip_dir().join("pending-mod-install.json")).unwrap(), "{ }");
+        assert_eq!(std::fs::read_to_string(b.pip_dir().join("pending-mod-install.json")).unwrap(), "{}");
+    }
+
+    #[test]
+    fn recover_pending_requires_explicit_confirmation() {
+        let t = tempfile::tempdir().unwrap();
+        let inst_dir = t.path().join("MO2");
+        let game_dir = t.path().join("Game");
+        std::fs::create_dir_all(inst_dir.join("pip")).unwrap();
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(
+            inst_dir.join("ModOrganizer.ini"),
+            format!("[General]\ngameName=New Vegas\ngamePath={}\n", game_dir.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+        std::fs::write(inst_dir.join("pip/pending-mod-install.json"), "{}").unwrap();
+        let inst = Instance::open(&inst_dir).unwrap();
+        let err = format!("{:#}", recover_pending_for(&inst, false, "").unwrap_err());
+        assert!(err.contains("explicit user confirmation"), "{err}");
+        assert!(inst_dir.join("pip/pending-mod-install.json").exists());
     }
 }

@@ -29,7 +29,7 @@ thread_local! { static FAIL_AT: std::cell::Cell<&'static str> = const { std::cel
 
 fn test_failure(point: &str) -> Result<()> {
     #[cfg(test)]
-    if FAIL_AT.with(|f| f.get() == point) {
+    if FAIL_AT.with(|f| f.get().split(',').any(|p| p == point)) {
         bail!("injected failure at {point}");
     }
     let _ = point;
@@ -66,6 +66,40 @@ pub struct ModRecord {
     pub target: Target,
     #[serde(default)]
     pub root_files: Vec<String>,
+    /// Lowercase relative path -> SHA-256 of each game-root file written by Pip.
+    /// Used on upgrades to remove obsolete files only when provably untouched.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub root_file_hashes: BTreeMap<String, String>,
+    /// Directory content SHA-256 captured at verified installation time for Data mods.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_digest: Option<String>,
+    /// File states queried by this mod's FOMOD installer when it was installed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fomod_deps: BTreeMap<String, FileState>,
+    /// True once `fomod_deps` has been recorded or verified for this install;
+    /// false on legacy `state.json` records created before dependency tracking.
+    #[serde(default)]
+    pub fomod_deps_tracked: bool,
+}
+
+fn deserialize_owned_removed<'de, D>(deserializer: D) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Map(BTreeMap<String, String>),
+        LegacySet(Vec<serde::de::IgnoredAny>),
+    }
+    match Raw::deserialize(deserializer)? {
+        Raw::Map(m) => Ok(m),
+        // Legacy name-only entries cannot prove the folder was not replaced by the user.
+        Raw::LegacySet(items) => {
+            let _ = items;
+            Ok(BTreeMap::new())
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -74,6 +108,11 @@ pub struct State {
     pub pack: Option<String>,
     #[serde(default)]
     pub mods: BTreeMap<String, ModRecord>,
+    /// Lowercase names of Pip-created Data mod folders that left the pack, mapped to
+    /// their directory content SHA-256 at removal time. Pip only reclaims a removed
+    /// folder without `--force` when its contents still match this digest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_owned_removed")]
+    pub owned_removed: BTreeMap<String, String>,
     /// Manual steps the person has marked done, by lowercase name.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub steps_done: BTreeSet<String>,
@@ -87,7 +126,7 @@ impl State {
         let journal = inst.pip_dir().join("pending-mod-install.json");
         if journal.exists() {
             bail!(
-                "an interrupted mod installation needs manual recovery; inspect {} and the mod backups before retrying",
+                "an interrupted mod installation needs manual recovery; inspect {} or run `pipmod recover` (or use the Recovery banner in Pip) before retrying",
                 journal.display()
             );
         }
@@ -574,17 +613,201 @@ fn replace_dir(staged: &Path, target: &Path) -> Result<Option<PathBuf>, SwapErro
     Ok(Some(backup))
 }
 
+fn dir_fingerprint(dir: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut entries = Vec::new();
+    for entry in walkdir::WalkDir::new(dir).follow_links(false) {
+        let entry = entry?;
+        if entry.path() == dir {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(dir)?.to_string_lossy().replace('\\', "/");
+        entries.push((rel.to_lowercase(), rel, entry.path().to_path_buf(), entry.file_type()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 65536];
+    for (_, rel, path, ft) in entries {
+        if ft.is_symlink() {
+            hash.update(b"l");
+            hash.update(rel.as_bytes());
+            hash.update([0]);
+        } else if ft.is_dir() {
+            hash.update(b"d");
+            hash.update(rel.as_bytes());
+            hash.update([0]);
+        } else if ft.is_file() {
+            hash.update(b"f");
+            hash.update(rel.as_bytes());
+            hash.update([0]);
+            let mut file = fs::File::open(&path)?;
+            let mut total = 0u64;
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                hash.update(&buf[..n]);
+            }
+            hash.update(total.to_le_bytes());
+        }
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn fomod_deps_changed(rec: &ModRecord, view: &DataView) -> bool {
+    rec.fomod_deps.iter().any(|(file, expected)| view.state(file) != *expected)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FomodStaleness {
+    UpToDate { mark_tracked: bool },
+    NeedsReeval,
+}
+
+fn available_archive_path(m: &LockedMod, f: &LockedFile, inst: &Instance) -> Option<PathBuf> {
+    if let Some(local) = &f.local {
+        return local.is_file().then(|| local.clone());
+    }
+    let cache = cache_path(m, f, inst).ok()?;
+    cache_valid(f, &cache)?;
+    let archive = cache.join("archive").join(&f.file_name);
+    archive.is_file().then_some(archive)
+}
+
+fn check_fomod_staleness(m: &LockedMod, rec: &ModRecord, inst: &Instance, view: &DataView) -> FomodStaleness {
+    if m.target != Target::Data {
+        return FomodStaleness::UpToDate { mark_tracked: false };
+    }
+    if rec.fomod_deps_tracked {
+        return if fomod_deps_changed(rec, view) {
+            FomodStaleness::NeedsReeval
+        } else {
+            FomodStaleness::UpToDate { mark_tracked: false }
+        };
+    }
+    // Legacy state record created before `fomod_deps` tracking existed:
+    // probe cached/local archives offline when available so plain mods migrate
+    // silently while dependency-sensitive FOMODs re-evaluate safely.
+    let available: Option<Vec<PathBuf>> = m.files.iter().map(|f| available_archive_path(m, f, inst)).collect();
+    if let Some(paths) = available {
+        for p in paths {
+            match crate::archive::read_fomod_config(&p, m.subdir.as_deref()) {
+                Ok(crate::archive::FomodProbe::Plain) => {}
+                Ok(crate::archive::FomodProbe::Xml(bytes)) => {
+                    if !fomod::parse(&bytes).is_ok_and(|module| !module.has_file_deps()) {
+                        return FomodStaleness::NeedsReeval;
+                    }
+                }
+                Ok(crate::archive::FomodProbe::NeedsFullExtract)
+                | Ok(crate::archive::FomodProbe::ScriptInstaller(_))
+                | Err(_) => return FomodStaleness::NeedsReeval,
+            }
+        }
+        return FomodStaleness::UpToDate { mark_tracked: true };
+    }
+    // Missing archives cannot prove that a legacy installer had no dependencies.
+    // Re-evaluate rather than silently preserving potentially stale selections.
+    FomodStaleness::NeedsReeval
+}
+
+fn build_data_view(
+    lock: &Lock,
+    state: &State,
+    inst: &Instance,
+    profile: &Profile,
+    partial: bool,
+) -> Result<(HashSet<String>, DataView)> {
+    let in_lock: HashSet<String> = lock.mods.iter().map(|m| m.name.to_lowercase()).collect();
+    // Mods an earlier run installed that have left the pack.
+    let previously: HashSet<String> = if partial {
+        HashSet::new()
+    } else {
+        state
+            .mods
+            .iter()
+            .filter(|(k, r)| r.target == Target::Data && !in_lock.contains(*k))
+            .map(|(k, _)| k.clone())
+            .collect()
+    };
+    let mut replaced = previously.clone();
+    replaced.extend(lock.mods.iter().filter(|m| m.target == Target::Data).map(|m| m.name.to_lowercase()));
+    let view = DataView::new(inst, profile, &replaced)?;
+    Ok((previously, view))
+}
+
+/// Lowercase names of enabled Data mods in `lock` that need FOMOD re-evaluation
+/// (either because a recorded `fileDependency` changed or a legacy state record
+/// requires safe FOMOD migration).
+pub fn stale_fomod_mods(
+    lock: &Lock,
+    state: &State,
+    inst: &Instance,
+    profile: Option<&str>,
+    partial: bool,
+) -> HashSet<String> {
+    let Ok(prof) = inst.profile(profile) else {
+        return HashSet::new();
+    };
+    let Ok((_, mut view)) = build_data_view(lock, state, inst, &prof, partial) else {
+        return HashSet::new();
+    };
+    let mut stale = HashSet::new();
+    for (index, m) in lock.mods.iter().enumerate() {
+        if !m.enabled || m.target != Target::Data {
+            continue;
+        }
+        view.earlier = lock.mods[..index]
+            .iter()
+            .filter(|e| e.target == Target::Data && e.enabled)
+            .map(|e| inst.mods_dir.join(&e.name))
+            .collect();
+        let key = m.name.to_lowercase();
+        if let Some(rec) = state.mods.get(&key)
+            && mod_up_to_date(m, state, inst)
+            && check_fomod_staleness(m, rec, inst, &view) == FomodStaleness::NeedsReeval
+        {
+            stale.insert(key);
+        }
+    }
+    stale
+}
+
+/// Whether applying `lock` to `inst` will need to download any uncached file
+/// from Nexus (including FOMOD dependency-triggered reinstalls).
+pub fn needs_nexus_fetch(lock: &Lock, state: &State, inst: &Instance, profile: Option<&str>, partial: bool) -> bool {
+    let profile_ok = inst.profile(profile).is_ok();
+    let fomod_stale = stale_fomod_mods(lock, state, inst, profile, partial);
+    lock.mods.iter().any(|m| {
+        if !m.enabled || m.target == Target::Manual {
+            return false;
+        }
+        let key = m.name.to_lowercase();
+        let needs_reeval =
+            fomod_stale.contains(&key) || (!profile_ok && state.mods.get(&key).is_some_and(|r| !r.fomod_deps_tracked));
+        if mod_up_to_date(m, state, inst) && !needs_reeval {
+            return false;
+        }
+        m.files.iter().any(|f| f.file_id.is_some() && !archive_cached(m, f, inst))
+    })
+}
+
 fn install_data_mod(
     m: &LockedMod,
     archives: &[PathBuf],
     staging: &Path,
     view: &DataView,
     report: &mut Report,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, BTreeMap<String, FileState>)> {
     let out = staging.join("__out");
     fs::create_dir_all(&out)?;
     let file_state = |f: &str| view.state(f);
     let mut had_fomod = false;
+    let mut fomod_deps = BTreeMap::new();
     for (i, a) in archives.iter().enumerate() {
         let ex = staging.join(format!("x{i}"));
         crate::archive::extract(a, &ex)?;
@@ -595,6 +818,7 @@ fn install_data_mod(
                 had_fomod = true;
                 let module = fomod::load(&config)?;
                 let res = fomod::resolve(&module, &m.fomod, &file_state)?;
+                fomod_deps.extend(res.file_deps);
                 report.notes.extend(res.notes.iter().map(|n| format!("{}: {n}", m.name)));
                 fomod::install(&res.files, &root, &out)?;
                 report.fomod.push(FomodReport { name: m.name.clone(), choices: res.choices });
@@ -608,82 +832,703 @@ fn install_data_mod(
     if !m.fomod.is_empty() && !had_fomod {
         bail!("recipe gives FOMOD choices for {}, but none of its archives have a FOMOD installer", m.name);
     }
-    Ok(out)
+    Ok((out, fomod_deps))
 }
 
-fn install_game_root(
+/// Whether a mod's recorded installation is still present on disk and matches its lock fingerprint.
+pub fn mod_up_to_date(m: &LockedMod, state: &State, inst: &Instance) -> bool {
+    let Some(rec) = state.mods.get(&m.name.to_lowercase()) else {
+        return false;
+    };
+    if rec.fingerprint != m.fingerprint() || rec.target != m.target {
+        return false;
+    }
+    match m.target {
+        Target::Data => inst.mods_dir.join(&m.name).is_dir(),
+        Target::GameRoot => {
+            let Some(game) = inst.game_path.as_deref() else {
+                return false;
+            };
+            rec.root_files.iter().all(|rel| crate::paths::find_ci(game, rel).is_some())
+        }
+        Target::Manual => true,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GameRootJournalEntry {
+    rel: String,
+    target: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planned_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GameRootJournal {
+    kind: String,
+    #[serde(rename = "mod")]
+    mod_name: String,
+    target: PathBuf,
+    rollback_dir: PathBuf,
+    #[serde(default)]
+    created: Vec<GameRootJournalEntry>,
+    #[serde(default)]
+    overwritten: Vec<GameRootJournalEntry>,
+    #[serde(default)]
+    removed: Vec<GameRootJournalEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_fingerprint: Option<String>,
+    #[serde(default)]
+    previous_record_captured: bool,
+    #[serde(default)]
+    previous_record: Option<ModRecord>,
+    new_fingerprint: String,
+    instructions: String,
+}
+
+/// Read-only summary of an interrupted install journal, including any conflicts
+/// that block automatic recovery so the user can review before confirming.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRecovery {
+    pub kind: String,
+    pub mod_name: String,
+    pub journal_path: PathBuf,
+    pub rollback_dir: Option<PathBuf>,
+    pub recoverable: bool,
+    pub created: Vec<String>,
+    pub overwritten: Vec<String>,
+    pub removed: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub message: String,
+}
+
+/// Verified outcome of an explicit game-root journal recovery.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryReport {
+    pub mod_name: String,
+    pub restored: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+struct GameRootPlan {
+    sources: Vec<(String, PathBuf, PathBuf)>,
+    journal: GameRootJournal,
+    notes: Vec<String>,
+}
+
+impl GameRootJournal {
+    fn rollback(&self) -> Result<()> {
+        self.restore_files()?;
+        Ok(())
+    }
+
+    fn restore_files(&self) -> Result<()> {
+        let mut errors = Vec::new();
+        let has_work = !self.created.is_empty() || !self.overwritten.is_empty() || !self.removed.is_empty();
+        if has_work && let Err(e) = test_failure("game-root-rollback") {
+            errors.push(e.to_string());
+        }
+        // Remove newly created files first (only if they exist as regular files).
+        for entry in self.created.iter().rev() {
+            crate::paths::clear_readonly(&entry.target);
+            match fs::remove_file(&entry.target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("{}: {e}", entry.target.display())),
+            }
+        }
+        // Restore overwritten and removed files from their persisted snapshots.
+        for entry in self.overwritten.iter().chain(self.removed.iter()).rev() {
+            let Some(ref snap) = entry.snapshot else {
+                errors.push(format!("{}: missing rollback snapshot path", entry.target.display()));
+                continue;
+            };
+            if let Some(p) = entry.target.parent()
+                && let Err(e) = fs::create_dir_all(p)
+            {
+                errors.push(format!("{}: {e}", entry.target.display()));
+                continue;
+            }
+            if let Err(e) = atomic_game_root_copy(snap, &entry.target) {
+                errors.push(format!("{}: {e}", entry.target.display()));
+            }
+        }
+        if !errors.is_empty() {
+            bail!("{}", errors.join("; "));
+        }
+        Ok(())
+    }
+
+    fn commit(&self) {
+        if self.rollback_dir.exists() {
+            crate::paths::remove_dir_all_force(&self.rollback_dir).ok();
+        }
+    }
+}
+
+fn check_game_root_recovery_conflicts(journal: &GameRootJournal, inst: &Instance) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    let state = match fs::read_to_string(State::path(inst)) {
+        Ok(text) => serde_json::from_str::<State>(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) => {
+            conflicts.push(format!("cannot read state: {e}"));
+            return conflicts;
+        }
+    };
+    match state {
+        Err(e) => conflicts.push(format!("cannot parse state: {e}")),
+        Ok(state) => {
+            let current = state.mods.get(&journal.mod_name.to_lowercase());
+            let fingerprint = current.map(|r| &r.fingerprint);
+            if fingerprint != journal.previous_fingerprint.as_ref()
+                && (fingerprint != Some(&journal.new_fingerprint) || !journal.previous_record_captured)
+            {
+                conflicts.push("state record changed or previous record is unavailable; manual reconciliation required".into());
+            }
+        }
+    }
+    let Some(game) = inst.game_path.as_deref() else {
+        conflicts.push("MO2 instance has no gamePath configured".into());
+        return conflicts;
+    };
+    let game_canon = fs::canonicalize(game).unwrap_or_else(|_| game.to_path_buf());
+    let rb_canon = fs::canonicalize(&journal.rollback_dir).unwrap_or_else(|_| journal.rollback_dir.clone());
+
+    let check_in_game = |entry: &GameRootJournalEntry, conflicts: &mut Vec<String>| -> bool {
+        if let Err(e) = crate::paths::check_relative(&entry.rel) {
+            conflicts.push(format!("{}: invalid journal path ({e})", entry.rel));
+            return false;
+        }
+        if let Some(parent) = entry.target.parent().and_then(|p| fs::canonicalize(p).ok())
+            && !parent.starts_with(&game_canon)
+        {
+            conflicts.push(format!("{}: target {} escapes the game folder", entry.rel, entry.target.display()));
+            return false;
+        }
+        true
+    };
+
+    for entry in &journal.created {
+        if !check_in_game(entry, &mut conflicts) {
+            continue;
+        }
+        match fs::symlink_metadata(&entry.target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => conflicts.push(format!("{}: cannot inspect file ({e})", entry.rel)),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                conflicts.push(format!("{}: exists as a non-file or symlink; refusing to remove", entry.rel));
+            }
+            Ok(_) => {
+                let actual = crate::lock::archive_sha256(&entry.target).ok();
+                if entry.planned_sha256.is_none() || actual != entry.planned_sha256 {
+                    conflicts.push(format!(
+                        "{}: file was modified or replaced after the interrupted install; refusing to delete user edits",
+                        entry.rel
+                    ));
+                }
+            }
+        }
+    }
+
+    for entry in &journal.overwritten {
+        if !check_in_game(entry, &mut conflicts) {
+            continue;
+        }
+        let Some(ref snap) = entry.snapshot else {
+            conflicts.push(format!("{}: missing rollback snapshot path in journal", entry.rel));
+            continue;
+        };
+        let snap_canon = fs::canonicalize(snap).ok();
+        let snap_ok = snap_canon.as_ref().is_some_and(|p| p.starts_with(&rb_canon))
+            && entry.snapshot_sha256.is_some()
+            && crate::lock::archive_sha256(snap).ok() == entry.snapshot_sha256;
+        if !snap_ok {
+            conflicts.push(format!("{}: rollback snapshot {} is missing or corrupted", entry.rel, snap.display()));
+            continue;
+        }
+        match fs::symlink_metadata(&entry.target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => conflicts.push(format!("{}: cannot inspect file ({e})", entry.rel)),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                conflicts.push(format!("{}: exists as a non-file or symlink; refusing to overwrite", entry.rel));
+            }
+            Ok(_) => {
+                let actual = crate::lock::archive_sha256(&entry.target).ok();
+                let matches_expected = (entry.planned_sha256.is_some() && actual == entry.planned_sha256)
+                    || actual == entry.snapshot_sha256;
+                if !matches_expected {
+                    conflicts.push(format!(
+                        "{}: file was modified after the interrupted install; refusing to overwrite user edits",
+                        entry.rel
+                    ));
+                }
+            }
+        }
+    }
+
+    for entry in &journal.removed {
+        if !check_in_game(entry, &mut conflicts) {
+            continue;
+        }
+        let Some(ref snap) = entry.snapshot else {
+            conflicts.push(format!("{}: missing rollback snapshot path in journal", entry.rel));
+            continue;
+        };
+        let snap_canon = fs::canonicalize(snap).ok();
+        let snap_ok = snap_canon.as_ref().is_some_and(|p| p.starts_with(&rb_canon))
+            && entry.snapshot_sha256.is_some()
+            && crate::lock::archive_sha256(snap).ok() == entry.snapshot_sha256;
+        if !snap_ok {
+            conflicts.push(format!("{}: rollback snapshot {} is missing or corrupted", entry.rel, snap.display()));
+            continue;
+        }
+        match fs::symlink_metadata(&entry.target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => conflicts.push(format!("{}: cannot inspect file ({e})", entry.rel)),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                conflicts.push(format!("{}: exists as a non-file or symlink; refusing to overwrite", entry.rel));
+            }
+            Ok(_) => {
+                let actual = crate::lock::archive_sha256(&entry.target).ok();
+                if actual != entry.snapshot_sha256 {
+                    conflicts.push(format!(
+                        "{}: a different file now exists at this path; refusing to overwrite user file",
+                        entry.rel
+                    ));
+                }
+            }
+        }
+    }
+
+    conflicts
+}
+
+/// Inspect any pending interrupted-install journal without changing anything on disk.
+pub fn inspect_pending_install(inst: &Instance) -> Result<Option<PendingRecovery>> {
+    let journal_path = inst.pip_dir().join("pending-mod-install.json");
+    let text = match fs::read_to_string(&journal_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", journal_path.display())),
+    };
+    let raw: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(Some(PendingRecovery {
+                kind: "corrupt".into(),
+                mod_name: String::new(),
+                journal_path: journal_path.clone(),
+                rollback_dir: None,
+                recoverable: false,
+                created: vec![],
+                overwritten: vec![],
+                removed: vec![],
+                conflicts: vec![format!("journal JSON could not be parsed: {e}")],
+                message: format!(
+                    "An interrupted installation journal at {} is unreadable. Inspect the game/mod folders and backups manually before removing it.",
+                    journal_path.display()
+                ),
+            }));
+        }
+    };
+    if raw.get("kind").and_then(|v| v.as_str()) != Some("game-root") {
+        let target = raw.get("target").and_then(|v| v.as_str()).unwrap_or("unknown");
+        return Ok(Some(PendingRecovery {
+            kind: raw.get("kind").and_then(|v| v.as_str()).unwrap_or("data").into(),
+            mod_name: Path::new(target).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            journal_path: journal_path.clone(),
+            rollback_dir: raw.get("backup_root").and_then(|v| v.as_str()).map(PathBuf::from),
+            recoverable: false,
+            created: vec![],
+            overwritten: vec![],
+            removed: vec![],
+            conflicts: vec!["mod-folder swap journals require manual reconciliation".into()],
+            message: format!(
+                "An interrupted mod folder swap needs manual recovery. Inspect {} and the mod backups before retrying.",
+                journal_path.display()
+            ),
+        }));
+    }
+    let journal: GameRootJournal = serde_json::from_value(raw)
+        .with_context(|| format!("parsing game-root install journal {}", journal_path.display()))?;
+    let conflicts = check_game_root_recovery_conflicts(&journal, inst);
+    let recoverable = conflicts.is_empty();
+    let restore_count = journal.overwritten.len() + journal.removed.len();
+    let create_count = journal.created.len();
+    let message = if recoverable {
+        format!(
+            "An interrupted game-folder install of {} left a recovery journal. Confirm recovery to restore {restore_count} file(s) and remove {create_count} newly created file(s).",
+            journal.mod_name
+        )
+    } else {
+        format!(
+            "An interrupted game-folder install of {} cannot be automatically recovered because {} conflict(s) were found (user-edited or missing files are protected). Resolve the conflicts below before retrying recovery.",
+            journal.mod_name,
+            conflicts.len()
+        )
+    };
+    Ok(Some(PendingRecovery {
+        kind: journal.kind,
+        mod_name: journal.mod_name,
+        journal_path,
+        rollback_dir: Some(journal.rollback_dir),
+        recoverable,
+        created: journal.created.iter().map(|e| e.rel.clone()).collect(),
+        overwritten: journal.overwritten.iter().map(|e| e.rel.clone()).collect(),
+        removed: journal.removed.iter().map(|e| e.rel.clone()).collect(),
+        conflicts,
+        message,
+    }))
+}
+
+/// Safely recover an interrupted `game-root` install journal after explicit
+/// user confirmation: verifies no user-edited conflicts exist before mutating
+/// any file, restores overwritten and removed files from `rollback_dir`,
+/// removes newly created files, verifies the final on-disk state, and only
+/// then removes `rollback_dir` and clears the journal.
+pub fn recover_game_root_journal_checked(inst: &Instance, identity: &str) -> Result<RecoveryReport> {
+    if identity.is_empty() {
+        bail!("the selected instance or recovery journal changed; review recovery again");
+    }
+    recover_game_root_journal_inner(inst, Some(identity))
+}
+
+pub fn recover_game_root_journal(inst: &Instance) -> Result<RecoveryReport> {
+    recover_game_root_journal_inner(inst, None)
+}
+
+fn recover_game_root_journal_inner(inst: &Instance, identity: Option<&str>) -> Result<RecoveryReport> {
+    let _operation = acquire_operation_lock(inst)?;
+    if !cfg!(test)
+        && let Some(why) = mo2::check_busy()?
+    {
+        bail!("{why}. Close Mod Organizer 2 and Fallout: New Vegas before recovering.");
+    }
+    let journal_path = inst.pip_dir().join("pending-mod-install.json");
+    let bytes = fs::read(&journal_path)
+        .with_context(|| format!("reading pending install journal {}", journal_path.display()))?;
+    if let Some(expected) = identity {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(inst)?);
+        hash.update(&bytes);
+        let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if actual != expected {
+            bail!("the selected instance or recovery journal changed; review recovery again");
+        }
+    }
+    let journal: GameRootJournal = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing pending game-root install journal {}", journal_path.display()))?;
+    if journal.kind != "game-root" {
+        bail!("pending install journal is {:?}, not \"game-root\"", journal.kind);
+    }
+    let conflicts = check_game_root_recovery_conflicts(&journal, inst);
+    if !conflicts.is_empty() {
+        bail!(
+            "cannot safely recover game-root install for {} due to {} conflict(s):\n  - {}\nResolve or back up these files first; nothing was changed.",
+            journal.mod_name,
+            conflicts.len(),
+            conflicts.join("\n  - ")
+        );
+    }
+
+    // Perform restoration while keeping rollback_dir intact until post-recovery verification passes.
+    journal.restore_files()?;
+
+    // Verify every created file is gone and every restored file matches its snapshot digest.
+    let mut verify_errors = Vec::new();
+    for entry in &journal.created {
+        if entry.target.exists() {
+            verify_errors.push(format!("{}: still exists after recovery", entry.rel));
+        }
+    }
+    for entry in journal.overwritten.iter().chain(journal.removed.iter()) {
+        match crate::lock::archive_sha256(&entry.target) {
+            Ok(actual) if Some(actual.as_str()) == entry.snapshot_sha256.as_deref() => {}
+            Ok(_) => verify_errors.push(format!("{}: restored digest mismatch", entry.rel)),
+            Err(e) => verify_errors.push(format!("{}: unreadable after recovery ({e})", entry.rel)),
+        }
+    }
+    if !verify_errors.is_empty() {
+        bail!(
+            "recovery verification failed (snapshots preserved at {} and journal kept at {}): {}",
+            journal.rollback_dir.display(),
+            journal_path.display(),
+            verify_errors.join("; ")
+        );
+    }
+
+    if journal.previous_record_captured {
+        let mut state: State = match fs::read_to_string(State::path(inst)) {
+            Ok(text) => serde_json::from_str(&text).context("parsing pip/state.json during recovery")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(e.into()),
+        };
+        let key = journal.mod_name.to_lowercase();
+        if let Some(record) = &journal.previous_record {
+            state.mods.insert(key, record.clone());
+        } else {
+            state.mods.remove(&key);
+        }
+        state.save(inst)?;
+    }
+    test_failure("recovery-clear-journal")?;
+    fs::remove_file(&journal_path).context("clearing recovered game-root install journal")?;
+    journal.commit();
+    Ok(RecoveryReport {
+        mod_name: journal.mod_name,
+        restored: journal.overwritten.iter().chain(journal.removed.iter()).map(|e| e.rel.clone()).collect(),
+        removed: journal.created.iter().map(|e| e.rel.clone()).collect(),
+    })
+}
+
+fn new_game_root_rollback_dir(inst: &Instance) -> PathBuf {
+    let base = inst.pip_dir();
+    let stamp = crate::paths::timestamp();
+    let mut n = 0u32;
+    loop {
+        let p = base.join(format!(".pip-game-root-rollback-{stamp}-{n}"));
+        if !p.exists() {
+            return p;
+        }
+        n += 1;
+    }
+}
+
+fn write_install_journal(journal: &Path, data: &serde_json::Value) -> Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(journal)?;
+    let write_res = file.write_all(serde_json::to_string_pretty(data)?.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        fs::remove_file(journal).ok();
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Phase 1 of game-root installation: extract archives in staging, compute all
+/// creates, overwrites, and verified-untouched obsolete removals, and snapshot
+/// every file that will be overwritten or removed BEFORE mutating `game`.
+#[allow(clippy::too_many_arguments)]
+fn plan_game_root(
     m: &LockedMod,
     archives: &[PathBuf],
     staging: &Path,
     game: &Path,
     backup: &Path,
-    previous: &[String],
-) -> Result<Vec<String>> {
+    rollback_dir: &Path,
+    rec: Option<&ModRecord>,
+    other_root_files: &HashSet<String>,
+    fp: &str,
+) -> Result<GameRootPlan> {
+    let previous: &[String] = rec.map(|r| r.root_files.as_slice()).unwrap_or(&[]);
+    let previous_hashes = rec.map(|r| &r.root_file_hashes);
     let mut backed_up: HashSet<String> = previous.iter().map(|s| s.to_lowercase()).collect();
-    let mut placed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    let mut written: Vec<String> = previous.to_vec();
-    let mut seen_rel: HashSet<String> = previous.iter().map(|s| s.to_lowercase()).collect();
 
-    let copy_result: Result<()> = (|| {
-        for (i, a) in archives.iter().enumerate() {
-            let ex = staging.join(format!("x{i}"));
-            crate::archive::extract(a, &ex)?;
-            let root = layout::detect_game_root(&ex, m.subdir.as_deref())?;
-            for e in walkdir::WalkDir::new(&root).follow_links(false) {
-                let e = e.with_context(|| format!("scanning extracted game-root files for {}", m.name))?;
-                if e.file_type().is_symlink() {
-                    bail!("refusing symlink in game-root archive for {}: {}", m.name, e.path().display());
-                }
-                if !e.file_type().is_file() {
-                    continue;
-                }
-                let rel = e.path().strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-                crate::paths::check_relative(&rel)?;
-                let target = crate::paths::join_ci_create(game, &rel)?;
-                let key = rel.to_lowercase();
-                let mut restore_src = None;
-                if target.is_file() && backed_up.insert(key.clone()) {
-                    let b = backup.join("game-root").join(&rel);
-                    fs::create_dir_all(b.parent().unwrap())?;
-                    fs::copy(&target, &b)?;
-                    restore_src = Some(b);
-                } else if target.is_file() {
-                    let prior_b = backup.join("game-root").join(&rel);
-                    if prior_b.is_file() {
-                        restore_src = Some(prior_b);
-                    }
-                }
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(p)?;
-                }
-                crate::paths::clear_readonly(&target);
-                fs::copy(e.path(), &target).with_context(|| format!("copying {rel} into the game folder"))?;
-                placed.push((target, restore_src));
-                if seen_rel.insert(key) {
-                    written.push(rel);
-                }
+    // Extract every archive first and resolve final source per relative path (later archive wins).
+    let mut planned_order: Vec<String> = Vec::new();
+    let mut planned_map: HashMap<String, (String, PathBuf)> = HashMap::new();
+    for (i, a) in archives.iter().enumerate() {
+        let ex = staging.join(format!("x{i}"));
+        crate::archive::extract(a, &ex)?;
+        let root = layout::detect_game_root(&ex, m.subdir.as_deref())?;
+        for e in walkdir::WalkDir::new(&root).follow_links(false) {
+            let e = e.with_context(|| format!("scanning extracted game-root files for {}", m.name))?;
+            if e.file_type().is_symlink() {
+                bail!("refusing symlink in game-root archive for {}: {}", m.name, e.path().display());
             }
-            crate::paths::remove_dir_all_force(&ex).ok();
+            if !e.file_type().is_file() {
+                continue;
+            }
+            let rel = e.path().strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            crate::paths::check_relative(&rel)?;
+            let key = rel.to_lowercase();
+            if !planned_map.contains_key(&key) {
+                planned_order.push(key.clone());
+            }
+            planned_map.insert(key, (rel, e.path().to_path_buf()));
+        }
+    }
+
+    let mut sources: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut created: Vec<GameRootJournalEntry> = Vec::new();
+    let mut overwritten: Vec<GameRootJournalEntry> = Vec::new();
+    let mut removed: Vec<GameRootJournalEntry> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    for key in &planned_order {
+        let (rel, src) = planned_map.get(key).unwrap();
+        let planned_sha256 = Some(crate::lock::archive_sha256(src)?);
+        let target = crate::paths::join_ci_create(game, rel)?;
+        if target.exists() && !target.is_file() {
+            bail!("game-root destination is not a file: {}", target.display());
+        }
+        if target.is_file() {
+            if backed_up.insert(key.clone()) {
+                let b = backup.join("game-root").join(rel);
+                fs::create_dir_all(b.parent().unwrap())?;
+                fs::copy(&target, &b)?;
+            }
+            let rb = rollback_dir.join(rel);
+            fs::create_dir_all(rb.parent().unwrap())?;
+            fs::copy(&target, &rb)?;
+            let snapshot_sha256 = Some(crate::lock::archive_sha256(&rb)?);
+            overwritten.push(GameRootJournalEntry {
+                rel: rel.clone(),
+                target: target.clone(),
+                snapshot: Some(rb),
+                planned_sha256,
+                snapshot_sha256,
+            });
+        } else {
+            created.push(GameRootJournalEntry {
+                rel: rel.clone(),
+                target: target.clone(),
+                snapshot: None,
+                planned_sha256,
+                snapshot_sha256: None,
+            });
+        }
+        sources.push((rel.clone(), src.clone(), target));
+    }
+
+    // Safely schedule removal of obsolete files from the previous version only when
+    // no other game-root mod owns them AND their on-disk digest matches what Pip installed.
+    for old_rel in previous {
+        let key = old_rel.to_lowercase();
+        if planned_map.contains_key(&key) {
+            continue;
+        }
+        let Some(existing) = crate::paths::find_ci(game, old_rel).filter(|p| p.is_file()) else {
+            continue;
+        };
+        if other_root_files.contains(&key) {
+            notes.push(format!(
+                "{}: obsolete game-folder file {old_rel} is still used by another mod; left in place",
+                m.name
+            ));
+            continue;
+        }
+        let expected_hash = previous_hashes.and_then(|h| h.get(&key));
+        let matches_installed = expected_hash
+            .is_some_and(|exp| crate::lock::archive_sha256(&existing).ok().as_deref() == Some(exp.as_str()));
+        if !matches_installed {
+            notes.push(format!(
+                "{}: obsolete game-folder file {old_rel} was modified or unverified; left in place",
+                m.name
+            ));
+            continue;
+        }
+        let rb = rollback_dir.join(old_rel);
+        fs::create_dir_all(rb.parent().unwrap())?;
+        fs::copy(&existing, &rb)?;
+        let snapshot_sha256 = Some(crate::lock::archive_sha256(&rb)?);
+        removed.push(GameRootJournalEntry {
+            rel: old_rel.clone(),
+            target: existing,
+            snapshot: Some(rb),
+            planned_sha256: None,
+            snapshot_sha256,
+        });
+    }
+
+    let journal = GameRootJournal {
+        kind: "game-root".into(),
+        mod_name: m.name.clone(),
+        target: game.to_path_buf(),
+        rollback_dir: rollback_dir.to_path_buf(),
+        created,
+        overwritten,
+        removed,
+        previous_fingerprint: rec.map(|r| r.fingerprint.clone()),
+        previous_record_captured: true,
+        previous_record: rec.cloned(),
+        new_fingerprint: fp.to_string(),
+        instructions: "Inspect the game folder and rollback_dir snapshots. Run recovery (or restore overwritten/removed files from rollback_dir and delete created files), then remove this journal and rollback_dir.".into(),
+    };
+    Ok(GameRootPlan { sources, journal, notes })
+}
+
+// Stage each file on the destination volume; interruption before rename leaves
+// the old destination (or its absence) intact, never a partial destination.
+fn atomic_game_root_copy(src: &Path, target: &Path) -> Result<()> {
+    use std::io::Write;
+    let parent = target.parent().ok_or_else(|| anyhow!("game-root target has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let mut n = 0u64;
+    let (temp, mut out) = loop {
+        let path = parent.join(format!(".pip-copy-{}-{n}.tmp", crate::paths::timestamp()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => break (path, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let result = (|| -> Result<()> {
+        #[cfg(test)]
+        if test_failure("copy-interrupted").is_err() {
+            out.write_all(b"partial")?;
+            bail!("injected interruption during copy");
+        }
+        std::io::copy(&mut fs::File::open(src)?, &mut out)?;
+        out.flush()?;
+        out.sync_all()?;
+        drop(out);
+        fs::set_permissions(&temp, fs::metadata(src)?.permissions())?;
+        test_failure("copy-before-rename")?;
+        let original_permissions = match fs::metadata(target) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        crate::paths::clear_readonly(target);
+        if let Err(err) = test_failure("rename-after-readonly").and_then(|_| fs::rename(&temp, target).map_err(Into::into)) {
+            if let Some(permissions) = original_permissions {
+                fs::set_permissions(target, permissions)
+                    .with_context(|| format!("rename failed ({err:#}) and restoring permissions on {} failed", target.display()))?;
+            }
+            return Err(err);
         }
         Ok(())
     })();
-
-    if let Err(err) = copy_result {
-        for (target, backup_src) in placed.into_iter().rev() {
-            match backup_src {
-                Some(b) if b.is_file() => {
-                    crate::paths::clear_readonly(&target);
-                    let _ = fs::copy(b, &target);
-                }
-                _ => {
-                    crate::paths::clear_readonly(&target);
-                    let _ = fs::remove_file(&target);
-                }
-            }
-        }
-        return Err(err);
+    if result.is_err() {
+        crate::paths::clear_readonly(&temp);
+        fs::remove_file(&temp).ok();
     }
-    Ok(written)
+    result
+}
+
+/// Phase 3 of game-root installation: copy planned files and remove verified
+/// untouched obsolete files after `pending-mod-install.json` has been synced.
+fn execute_game_root(plan: &GameRootPlan) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    let mut written = Vec::with_capacity(plan.sources.len());
+    let mut hashes = BTreeMap::new();
+    for (rel, src, target) in &plan.sources {
+        if let Some(p) = target.parent() {
+            fs::create_dir_all(p)?;
+        }
+        atomic_game_root_copy(src, target).with_context(|| format!("copying {rel} into the game folder"))?;
+        let digest = crate::lock::archive_sha256(target)?;
+        hashes.insert(rel.to_lowercase(), digest);
+        written.push(rel.clone());
+    }
+    for entry in &plan.journal.removed {
+        crate::paths::clear_readonly(&entry.target);
+        match fs::remove_file(&entry.target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing obsolete game-folder file {}", entry.rel)),
+        }
+    }
+    Ok((written, hashes))
 }
 
 /// Every plugin MO2 would show: game Data, then enabled mods from lowest to
@@ -882,7 +1727,19 @@ fn check_mod_folder_name(name: &str) -> Result<()> {
     crate::paths::check_single_name(name, "mod folder name")
 }
 
+// Keep this file permanently: removing it would let another process lock a
+// different inode while an existing operation still holds the original lock.
+fn acquire_operation_lock(inst: &Instance) -> Result<fs::File> {
+    fs::create_dir_all(inst.pip_dir())?;
+    let path = inst.pip_dir().join("operation.lock");
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)
+        .with_context(|| format!("opening instance operation lock {}", path.display()))?;
+    file.try_lock().with_context(|| format!("another instance operation is running (lock {})", path.display()))?;
+    Ok(file)
+}
+
 pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, log: &dyn Fn(&str)) -> Result<Report> {
+    let _operation = acquire_operation_lock(inst)?;
     let journal = inst.pip_dir().join("pending-mod-install.json");
     let state = State::load(inst)?;
     for m in &lock.mods {
@@ -898,8 +1755,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
                 check_mod_folder_name(&f.file_name)?;
             }
         }
-        let current = state.mods.get(&m.name.to_lowercase()).is_some_and(|r| r.fingerprint == m.fingerprint())
-            && (m.target == Target::GameRoot || inst.mods_dir.join(&m.name).is_dir());
+        let current = mod_up_to_date(m, &state, inst);
         for f in &m.files {
             if let Some(path) = &f.local {
                 if current
@@ -925,20 +1781,34 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
     let backup = new_backup_dir(inst);
     let staging_root = inst.pip_dir().join("staging");
     let in_lock: HashSet<String> = lock.mods.iter().map(|m| m.name.to_lowercase()).collect();
-    // Mods an earlier run installed that have left the pack.
-    let previously: HashSet<String> = if opts.partial {
-        HashSet::new()
-    } else {
-        state
-            .mods
+    let (previously, mut view) = build_data_view(lock, &state, inst, &profile, opts.partial)?;
+
+    // Fail fast before modifying any mod if a local archive needed for FOMOD
+    // re-evaluation is missing on disk.
+    for (index, m) in lock.mods.iter().enumerate() {
+        if m.target != Target::Data || !m.enabled {
+            continue;
+        }
+        view.earlier = lock.mods[..index]
             .iter()
-            .filter(|(k, r)| r.target == Target::Data && !in_lock.contains(*k))
-            .map(|(k, _)| k.clone())
-            .collect()
-    };
-    let mut replaced = previously.clone();
-    replaced.extend(lock.mods.iter().filter(|m| m.target == Target::Data && m.enabled).map(|m| m.name.to_lowercase()));
-    let mut view = DataView::new(inst, &profile, &replaced)?;
+            .filter(|e| e.target == Target::Data && e.enabled)
+            .map(|e| inst.mods_dir.join(&e.name))
+            .collect();
+        let key = m.name.to_lowercase();
+        if let Some(rec) = state.mods.get(&key)
+            && mod_up_to_date(m, &state, inst)
+            && check_fomod_staleness(m, rec, inst, &view) == FomodStaleness::NeedsReeval
+        {
+            for f in &m.files {
+                if let Some(path) = &f.local {
+                    let actual = crate::lock::archive_sha256(path)?;
+                    if f.sha256.as_deref() != Some(actual.as_str()) {
+                        bail!("local archive {} changed or has no digest; plan the pack again", path.display());
+                    }
+                }
+            }
+        }
+    }
 
     for (index, m) in lock.mods.iter().enumerate() {
         let key = m.name.to_lowercase();
@@ -968,9 +1838,17 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
         let rec = state.mods.get(&key);
         let fp = m.fingerprint();
         let mod_dir = inst.mods_dir.join(&m.name);
-        let up_to_date = rec.is_some_and(|r| r.fingerprint == fp) && (m.target == Target::GameRoot || mod_dir.is_dir());
+        let staleness = rec
+            .map(|r| check_fomod_staleness(m, r, inst, &view))
+            .unwrap_or(FomodStaleness::UpToDate { mark_tracked: false });
+        let up_to_date = mod_up_to_date(m, &state, inst) && staleness != FomodStaleness::NeedsReeval;
         if up_to_date {
             if !opts.dry_run {
+                if staleness == (FomodStaleness::UpToDate { mark_tracked: true })
+                    && let Some(r) = state.mods.get_mut(&key)
+                {
+                    r.fomod_deps_tracked = true;
+                }
                 for f in &m.files {
                     if f.local.is_none()
                         && let Ok(cache) = cache_path(m, f, inst)
@@ -984,7 +1862,18 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
             report.up_to_date.push(m.name.clone());
             continue;
         }
-        let foreign = m.target == Target::Data && mod_dir.exists() && rec.is_none();
+        if m.target == Target::Data && mod_dir.exists() && let Some(record) = rec {
+            let unchanged = record.installed_digest.as_ref().is_some_and(|expected|
+                dir_fingerprint(&mod_dir).is_ok_and(|actual| actual == *expected));
+            if !unchanged && !opts.allow_foreign() {
+                bail!("mods\\{} is modified or its installed contents are unverified; back up your edits or pass --force/--replace-foreign to replace it (the old folder will be kept in .pip-mod-backups)", m.name);
+            }
+        }
+        let owned = state
+            .owned_removed
+            .get(&key)
+            .is_some_and(|recorded| dir_fingerprint(&mod_dir).is_ok_and(|actual| actual == *recorded));
+        let foreign = m.target == Target::Data && mod_dir.exists() && rec.is_none() && !owned;
         if foreign && !opts.allow_foreign() {
             bail!(
                 "mods\\{} exists and was not installed by Pip; rename it, or pass --force to move it into the backup",
@@ -1011,7 +1900,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
         fs::create_dir_all(&staging)?;
         match m.target {
             Target::Data => {
-                let out = install_data_mod(m, &archives, &staging, &view, &mut report)
+                let (out, fomod_deps) = install_data_mod(m, &archives, &staging, &view, &mut report)
                     .with_context(|| format!("installing {}", m.name))?;
                 let ids: Vec<(u64, u64)> = m.files.iter().filter_map(|f| Some((m.nexus_mod?, f.file_id?))).collect();
                 mo2::write_mod_meta(
@@ -1022,6 +1911,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
                     m.files.first().map(|f| f.file_name.as_str()),
                     m.why.as_deref(),
                 )?;
+                let installed_digest = Some(dir_fingerprint(&out)?);
                 fs::create_dir_all(&inst.mods_dir)?;
                 fs::create_dir_all(inst.pip_dir())?;
                 let physical_mods = fs::canonicalize(&inst.mods_dir)?;
@@ -1029,18 +1919,7 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
                 let journal_data = serde_json::json!({"target": mod_dir, "backup_root": backup_root,
                     "previous_fingerprint": rec.map(|r| &r.fingerprint), "new_fingerprint": fp,
                     "instructions": "Inspect the target and backup root. Restore the previous folder to match state.json, or reconcile state manually; then remove this journal."});
-                {
-                    use std::io::Write;
-                    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&journal)?;
-                    let write_res = file
-                        .write_all(serde_json::to_string_pretty(&journal_data)?.as_bytes())
-                        .and_then(|_| file.sync_all());
-                    drop(file);
-                    if let Err(e) = write_res {
-                        fs::remove_file(&journal).ok();
-                        return Err(e.into());
-                    }
-                }
+                write_install_journal(&journal, &journal_data)?;
                 let replaced = match replace_dir(&out, &mod_dir) {
                     Ok(replaced) => replaced,
                     Err(e) => {
@@ -1055,9 +1934,19 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
                 };
                 test_failure("simulated-crash")?;
                 state.mods.insert(
-                    key,
-                    ModRecord { name: m.name.clone(), fingerprint: fp, target: m.target, root_files: vec![] },
+                    key.clone(),
+                    ModRecord {
+                        name: m.name.clone(),
+                        fingerprint: fp,
+                        target: m.target,
+                        root_files: vec![],
+                        root_file_hashes: BTreeMap::new(),
+                        installed_digest,
+                        fomod_deps,
+                        fomod_deps_tracked: true,
+                    },
                 );
+                state.owned_removed.remove(&key);
                 let saved =
                     test_failure("after-swap").and_then(|_| test_failure("before-save")).and_then(|_| state.save(inst));
                 if let Err(e) = saved {
@@ -1095,28 +1984,100 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
                     return Err(e);
                 }
                 fs::remove_file(&journal).context("clearing completed install journal")?;
-                if foreign && let Some(b) = replaced {
+                if let Some(b) = replaced {
                     report.notes.push(format!("{}: previous folder moved to {}", m.name, b.display()));
                 }
             }
             Target::GameRoot => {
                 let game = inst.game_path.clone().unwrap();
-                let prev = rec.map(|r| r.root_files.clone()).unwrap_or_default();
-                let files = install_game_root(m, &archives, &staging, &game, &backup, &prev)?;
-                report.notes.push(format!("{}: {} file(s) copied into {}", m.name, files.len(), game.display()));
+                fs::create_dir_all(inst.pip_dir())?;
+                let rollback_dir = new_game_root_rollback_dir(inst);
+                let other_root_files: HashSet<String> = state
+                    .mods
+                    .iter()
+                    .filter(|(k, r)| *k != &key && r.target == Target::GameRoot)
+                    .flat_map(|(_, r)| r.root_files.iter().map(|s| s.to_lowercase()))
+                    .collect();
+                let plan = match plan_game_root(
+                    m,
+                    &archives,
+                    &staging,
+                    &game,
+                    &backup,
+                    &rollback_dir,
+                    rec,
+                    &other_root_files,
+                    &fp,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        crate::paths::remove_dir_all_force(&rollback_dir).ok();
+                        crate::paths::remove_dir_all_force(&staging).ok();
+                        return Err(e);
+                    }
+                };
+                // Persist full intent (created, overwritten, removed, snapshots) BEFORE mutating `game`.
+                let journal_val = serde_json::to_value(&plan.journal)?;
+                if let Err(e) = write_install_journal(&journal, &journal_val) {
+                    crate::paths::remove_dir_all_force(&rollback_dir).ok();
+                    crate::paths::remove_dir_all_force(&staging).ok();
+                    return Err(e);
+                }
+                let (files, root_file_hashes) = match execute_game_root(&plan) {
+                    Ok(ok) => ok,
+                    Err(copy_err) => {
+                        crate::paths::remove_dir_all_force(&staging).ok();
+                        if let Err(rb_err) = plan.journal.rollback() {
+                            bail!(
+                                "{copy_err:#}; game-root rollback failed: {rb_err:#}; rollback snapshots preserved at {}; inspect {} before retrying",
+                                plan.journal.rollback_dir.display(),
+                                journal.display()
+                            );
+                        }
+                        fs::remove_file(&journal).context("clearing completed game-root rollback journal")?;
+                        plan.journal.commit();
+                        return Err(copy_err);
+                    }
+                };
+                test_failure("simulated-crash")?;
                 state.mods.insert(
                     key,
-                    ModRecord { name: m.name.clone(), fingerprint: fp, target: m.target, root_files: files },
+                    ModRecord {
+                        name: m.name.clone(),
+                        fingerprint: fp,
+                        target: m.target,
+                        root_files: files.clone(),
+                        root_file_hashes,
+                        installed_digest: None,
+                        fomod_deps: BTreeMap::new(),
+                        fomod_deps_tracked: true,
+                    },
                 );
+                let saved =
+                    test_failure("after-swap").and_then(|_| test_failure("before-save")).and_then(|_| state.save(inst));
+                if let Err(e) = saved {
+                    crate::paths::remove_dir_all_force(&staging).ok();
+                    if let Err(rb_err) = plan.journal.rollback() {
+                        bail!(
+                            "{e:#}; game-root rollback failed: {rb_err:#}; rollback snapshots preserved at {}; inspect {} before retrying",
+                            plan.journal.rollback_dir.display(),
+                            journal.display()
+                        );
+                    }
+                    fs::remove_file(&journal).context("clearing completed game-root rollback journal")?;
+                    plan.journal.commit();
+                    return Err(e);
+                }
+                test_failure("game-root-after-save")?;
+                fs::remove_file(&journal).context("clearing completed install journal")?;
+                plan.journal.commit();
+                report.notes.extend(plan.notes);
+                report.notes.push(format!("{}: {} file(s) copied into {}", m.name, files.len(), game.display()));
             }
             Target::Manual => unreachable!(),
         }
         crate::paths::remove_dir_all_force(&staging).ok();
         report.installed.push(m.name.clone());
-        // Save after every mod so an interrupted run resumes cleanly.
-        if m.target != Target::Data {
-            state.save(inst)?;
-        }
     }
 
     if opts.dry_run {
@@ -1133,8 +2094,15 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
         .collect();
     let managed: Vec<(String, bool)> = data_mods.iter().map(|m| (m.name.clone(), m.enabled)).collect();
     for k in &previously {
-        report.notes.push(format!("{}: no longer in the pack; disabled, folder kept", state.mods[k].name));
-        state.mods.remove(k);
+        let removed_rec = state.mods.remove(k).unwrap();
+        report.notes.push(format!("{}: no longer in the pack; disabled, folder kept", removed_rec.name));
+        let mod_dir = inst.mods_dir.join(&removed_rec.name);
+        if let Some(expected) = removed_rec.installed_digest
+            && mod_dir.is_dir()
+            && dir_fingerprint(&mod_dir).is_ok_and(|actual| actual == expected)
+        {
+            state.owned_removed.insert(k.clone(), expected);
+        }
     }
     for (k, r) in &state.mods {
         if r.target == Target::GameRoot && !in_lock.contains(k) && !opts.partial {
@@ -2226,5 +3194,912 @@ pub(crate) mod tests {
         let grep = apply(&glock, &inst, &remote, &Options::default(), &|_| {}).unwrap();
         assert_eq!(fs::read(game.join("shared.dll")).unwrap(), b"v2");
         assert_eq!(fs::read(grep.backup.unwrap().join("game-root/shared.dll")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn failed_game_root_upgrade_restores_previous_files_instead_of_deleting_them() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let game = inst.game_path.clone().unwrap();
+
+        let v1_zip = t.path().join("nvse-v1.zip");
+        make_zip(&v1_zip, &[("nvse_loader.exe", b"loader-v1"), ("nvse_1_4.dll", b"dll-v1")]);
+        let v2_part1 = t.path().join("nvse-v2-part1.zip");
+        make_zip(&v2_part1, &[("nvse_loader.exe", b"loader-v2"), ("new_extra.dll", b"extra-v2")]);
+        let v2_part2_bad = t.path().join("nvse-v2-part2.zip");
+        // Second archive fails extraction (symlink entry rejected by zip extractor)
+        {
+            let f = fs::File::create(&v2_part2_bad).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.add_symlink("bad_link", "..", opts).unwrap();
+            w.finish().unwrap();
+        }
+
+        let mut r1 = FakeRemote::default();
+        r1.add(3, "xNVSE", vec![(31, "v1", "nvse-v1.zip", Some(v1_zip))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n").unwrap();
+        let (lock1, _) = plan(&recipe, &r1).unwrap();
+        apply(&lock1, &inst, &r1, &Options::default(), &|_| {}).unwrap();
+        assert_eq!(fs::read(game.join("nvse_loader.exe")).unwrap(), b"loader-v1");
+        assert_eq!(fs::read(game.join("nvse_1_4.dll")).unwrap(), b"dll-v1");
+
+        // Upgrade to v2 where archive 1 overwrites nvse_loader.exe and adds new_extra.dll,
+        // then archive 2 fails extraction.
+        let mut r2 = FakeRemote::default();
+        r2.add(
+            3,
+            "xNVSE",
+            vec![
+                (32, "Part1", "nvse-v2-part1.zip", Some(v2_part1)),
+                (33, "Part2", "nvse-v2-part2.zip", Some(v2_part2_bad)),
+            ],
+        );
+        fs::write(
+            &recipe,
+            "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\nfiles=['Part1','Part2']\n",
+        )
+        .unwrap();
+        let (lock2, _) = plan(&recipe, &r2).unwrap();
+        assert!(apply(&lock2, &inst, &r2, &Options::default(), &|_| {}).is_err());
+
+        // Previous working files must be restored, and newly added v2 files removed.
+        assert_eq!(fs::read(game.join("nvse_loader.exe")).unwrap(), b"loader-v1");
+        assert_eq!(fs::read(game.join("nvse_1_4.dll")).unwrap(), b"dll-v1");
+        assert!(!game.join("new_extra.dll").exists());
+
+        // If state.save fails after game-root copy succeeds, game folder must also roll back.
+        let v3_zip = t.path().join("nvse-v3.zip");
+        make_zip(&v3_zip, &[("nvse_loader.exe", b"loader-v3"), ("brand_new.dll", b"v3")]);
+        let mut r3 = FakeRemote::default();
+        r3.add(3, "xNVSE", vec![(34, "v3", "nvse-v3.zip", Some(v3_zip))]);
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n").unwrap();
+        let (lock3, _) = plan(&recipe, &r3).unwrap();
+        FAIL_AT.with(|f| f.set("state-save"));
+        let res = apply(&lock3, &inst, &r3, &Options::default(), &|_| {});
+        FAIL_AT.with(|f| f.set(""));
+        assert!(res.is_err());
+        assert_eq!(fs::read(game.join("nvse_loader.exe")).unwrap(), b"loader-v1");
+        assert!(!game.join("brand_new.dll").exists());
+
+        // If a previously installed game-root file goes missing from disk, apply reinstalls it.
+        fs::remove_file(game.join("nvse_loader.exe")).unwrap();
+        let rep = apply(&lock1, &inst, &r1, &Options::default(), &|_| {}).unwrap();
+        assert_eq!(rep.installed, vec!["xNVSE"]);
+        assert_eq!(fs::read(game.join("nvse_loader.exe")).unwrap(), b"loader-v1");
+    }
+
+    #[test]
+    fn readding_a_previously_removed_pip_mod_succeeds_without_force() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a_zip = t.path().join("a.zip");
+        let b_zip = t.path().join("b.zip");
+        make_zip(&a_zip, &[("a.txt", b"a-v1")]);
+        make_zip(&b_zip, &[("b.txt", b"b-v1")]);
+
+        let mut r = FakeRemote::default();
+        r.add(1, "Mod A", vec![(11, "A", "a.zip", Some(a_zip))]);
+        r.add(2, "Mod B", vec![(21, "B", "b.zip", Some(b_zip))]);
+
+        let pack_a = t.path().join("pack-a.toml");
+        fs::write(&pack_a, "[pack]\nname='Pack A'\n[[mod]]\nname='Mod A'\nnexus=1\n").unwrap();
+        let pack_b = t.path().join("pack-b.toml");
+        fs::write(&pack_b, "[pack]\nname='Pack B'\n[[mod]]\nname='Mod B'\nnexus=2\n").unwrap();
+
+        let (lock_a, _) = plan(&pack_a, &r).unwrap();
+        let (lock_b, _) = plan(&pack_b, &r).unwrap();
+
+        // Install Pack A, switch to Pack B (disabling Mod A while keeping its folder),
+        // then switch back to Pack A without --force.
+        apply(&lock_a, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        apply(&lock_b, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        assert!(inst.mods_dir.join("Mod A").is_dir());
+
+        let rep = apply(&lock_a, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        assert_eq!(rep.installed, vec!["Mod A"]);
+        assert!(inst.mods_dir.join("Mod A/a.txt").is_file());
+    }
+
+    #[test]
+    fn fomod_does_not_see_a_mod_being_disabled_in_the_same_apply() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a_esp = plugin_bytes(true, &["FalloutNV.esm"]);
+        let a_zip = t.path().join("a.zip");
+        make_zip(&a_zip, &[("ModA.esm", &a_esp)]);
+
+        let xml = r#"<config><installSteps><installStep name="S"><optionalFileGroups><group name="Patch" type="SelectAny">
+            <plugins order="Explicit">
+              <plugin name="For ModA"><description/><files><file source="patch.esp" destination="PatchForA.esp"/></files>
+                <typeDescriptor><dependencyType><defaultType name="Optional"/><patterns><pattern>
+                  <dependencies><fileDependency file="ModA.esm" state="Active"/></dependencies><type name="Recommended"/>
+                </pattern></patterns></dependencyType></typeDescriptor>
+              </plugin>
+            </plugins></group></optionalFileGroups></installStep></installSteps></config>"#;
+        let patch_esp = plugin_bytes(false, &["FalloutNV.esm", "ModA.esm"]);
+        let b_zip = t.path().join("b.zip");
+        make_zip(&b_zip, &[("fomod/ModuleConfig.xml", xml.as_bytes()), ("patch.esp", &patch_esp)]);
+
+        let mut r = FakeRemote::default();
+        r.add(1, "ModA", vec![(11, "ModA", "a.zip", Some(a_zip))]);
+        r.add(2, "ModB", vec![(21, "ModB", "b.zip", Some(b_zip))]);
+
+        // Run 1: install and enable ModA.
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='ModA'\nnexus=1\n").unwrap();
+        let (lock1, _) = plan(&recipe, &r).unwrap();
+        apply(&lock1, &inst, &r, &Options::default(), &|_| {}).unwrap();
+
+        // Run 2: disable ModA and add FOMOD ModB in the same apply.
+        fs::write(
+            &recipe,
+            "[pack]\nname='P'\n[[mod]]\nname='ModA'\nnexus=1\nenabled=false\n[[mod]]\nname='ModB'\nnexus=2\n",
+        )
+        .unwrap();
+        let (lock2, _) = plan(&recipe, &r).unwrap();
+        let rep = apply(&lock2, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        assert!(rep.fomod[0].choices[0].selected.is_empty(), "FOMOD saw disabled ModA as Active: {:?}", rep.fomod);
+        assert!(!inst.mods_dir.join("ModB/PatchForA.esp").exists());
+        assert!(rep.check.as_ref().unwrap().is_clean(), "{:?}", rep.check);
+    }
+
+    #[test]
+    fn game_root_crash_journal_and_rollback_failure_preserve_snapshots() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let game = inst.game_path.clone().unwrap();
+
+        let v1_zip = t.path().join("nvse-v1.zip");
+        make_zip(&v1_zip, &[("nvse_loader.exe", b"loader-v1")]);
+        let mut r1 = FakeRemote::default();
+        r1.add(3, "xNVSE", vec![(31, "v1", "nvse-v1.zip", Some(v1_zip))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n").unwrap();
+        let (lock1, _) = plan(&recipe, &r1).unwrap();
+        apply(&lock1, &inst, &r1, &Options::default(), &|_| {}).unwrap();
+        assert_eq!(fs::read(game.join("nvse_loader.exe")).unwrap(), b"loader-v1");
+
+        // Simulated crash after copying v2 into the game folder must leave a pending journal
+        // and rollback snapshots, blocking subsequent runs until manually reconciled.
+        let v2_zip = t.path().join("nvse-v2.zip");
+        make_zip(&v2_zip, &[("nvse_loader.exe", b"loader-v2")]);
+        let mut r2 = FakeRemote::default();
+        r2.add(3, "xNVSE", vec![(32, "v2", "nvse-v2.zip", Some(v2_zip))]);
+        let (lock2, _) = plan(&recipe, &r2).unwrap();
+        FAIL_AT.with(|f| f.set("simulated-crash"));
+        let crash_res = apply(&lock2, &inst, &r2, &Options::default(), &|_| {});
+        FAIL_AT.with(|f| f.set(""));
+        assert!(crash_res.is_err());
+
+        let journal = inst.pip_dir().join("pending-mod-install.json");
+        assert!(journal.exists(), "game-root install must create a crash-recovery journal");
+        let jtext = fs::read_to_string(&journal).unwrap();
+        let jval: serde_json::Value = serde_json::from_str(&jtext).unwrap();
+        let rb_dir = PathBuf::from(jval["rollback_dir"].as_str().expect("journal should record rollback_dir"));
+        assert_eq!(fs::read(rb_dir.join("nvse_loader.exe")).unwrap(), b"loader-v1");
+
+        let blocked = apply(&lock2, &inst, &r2, &Options::default(), &|_| {}).unwrap_err().to_string();
+        assert!(blocked.contains("manual recovery"), "{blocked}");
+
+        // Clean up simulated crash manually and restore v1.
+        fs::copy(rb_dir.join("nvse_loader.exe"), game.join("nvse_loader.exe")).unwrap();
+        fs::remove_file(&journal).unwrap();
+        crate::paths::remove_dir_all_force(&rb_dir).unwrap();
+
+        // If state.save fails AND rollback itself fails, Pip must surface the rollback error,
+        // keep the pending journal, and preserve rollback snapshots outside staging.
+        let v3_zip = t.path().join("nvse-v3.zip");
+        make_zip(&v3_zip, &[("nvse_loader.exe", b"loader-v3")]);
+        let mut r3 = FakeRemote::default();
+        r3.add(3, "xNVSE", vec![(33, "v3", "nvse-v3.zip", Some(v3_zip))]);
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n").unwrap();
+        let (lock3, _) = plan(&recipe, &r3).unwrap();
+        FAIL_AT.with(|f| f.set("state-save,game-root-rollback"));
+        let err = apply(&lock3, &inst, &r3, &Options::default(), &|_| {}).unwrap_err().to_string();
+        FAIL_AT.with(|f| f.set(""));
+        assert!(err.contains("rollback"), "expected rollback error to be surfaced: {err}");
+        assert!(journal.exists(), "journal must stay on rollback failure");
+        let jval2: serde_json::Value = serde_json::from_str(&fs::read_to_string(&journal).unwrap()).unwrap();
+        let rb_dir2 = PathBuf::from(jval2["rollback_dir"].as_str().unwrap());
+        assert_eq!(fs::read(rb_dir2.join("nvse_loader.exe")).unwrap(), b"loader-v1");
+    }
+
+    #[test]
+    fn game_root_upgrade_dropping_old_file_does_not_reinstall_when_obsolete_file_missing() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let game = inst.game_path.clone().unwrap();
+
+        let v1_zip = t.path().join("nvse-v1.zip");
+        make_zip(&v1_zip, &[("nvse_loader.exe", b"v1"), ("obsolete.dll", b"old")]);
+        let mut r1 = FakeRemote::default();
+        r1.add(3, "xNVSE", vec![(31, "v1", "nvse-v1.zip", Some(v1_zip))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n").unwrap();
+        let (lock1, _) = plan(&recipe, &r1).unwrap();
+        apply(&lock1, &inst, &r1, &Options::default(), &|_| {}).unwrap();
+
+        // v2 no longer ships obsolete.dll: untouched obsolete file is removed on upgrade.
+        let v2_zip = t.path().join("nvse-v2.zip");
+        make_zip(&v2_zip, &[("nvse_loader.exe", b"v2")]);
+        let mut r2 = FakeRemote::default();
+        r2.add(3, "xNVSE", vec![(32, "v2", "nvse-v2.zip", Some(v2_zip))]);
+        let (lock2, _) = plan(&recipe, &r2).unwrap();
+        apply(&lock2, &inst, &r2, &Options::default(), &|_| {}).unwrap();
+        assert!(!game.join("obsolete.dll").exists());
+
+        // Subsequent apply must see xNVSE as up to date despite obsolete.dll being gone.
+        let rep = apply(&lock2, &inst, &r2, &Options::default(), &|_| {}).unwrap();
+        assert!(rep.installed.is_empty(), "should not reinstall for dropped v1 file: {:?}", rep.installed);
+        assert_eq!(rep.up_to_date, vec!["xNVSE"]);
+    }
+
+    #[test]
+    fn unchanged_fomod_dependent_is_reevaluated_when_dependency_is_disabled() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a_esp = plugin_bytes(true, &["FalloutNV.esm"]);
+        let a_zip = t.path().join("a.zip");
+        make_zip(&a_zip, &[("ModA.esm", &a_esp)]);
+
+        let xml = r#"<config><installSteps><installStep name="S"><optionalFileGroups><group name="Patch" type="SelectAny">
+            <plugins order="Explicit">
+              <plugin name="For ModA"><description/><files><file source="patch.esp" destination="PatchForA.esp"/></files>
+                <typeDescriptor><dependencyType><defaultType name="Optional"/><patterns><pattern>
+                  <dependencies><fileDependency file="ModA.esm" state="Active"/></dependencies><type name="Recommended"/>
+                </pattern></patterns></dependencyType></typeDescriptor>
+              </plugin>
+            </plugins></group></optionalFileGroups></installStep></installSteps></config>"#;
+        let patch_esp = plugin_bytes(false, &["FalloutNV.esm", "ModA.esm"]);
+        let b_zip = t.path().join("b.zip");
+        make_zip(&b_zip, &[("fomod/ModuleConfig.xml", xml.as_bytes()), ("patch.esp", &patch_esp)]);
+
+        let mut r = FakeRemote::default();
+        r.add(1, "ModA", vec![(11, "ModA", "a.zip", Some(a_zip))]);
+        r.add(2, "ModB", vec![(21, "ModB", "b.zip", Some(b_zip))]);
+
+        // Run 1: both ModA and FOMOD ModB installed -> PatchForA.esp is installed.
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='ModA'\nnexus=1\n[[mod]]\nname='ModB'\nnexus=2\n").unwrap();
+        let (lock1, _) = plan(&recipe, &r).unwrap();
+        apply(&lock1, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        assert!(inst.mods_dir.join("ModB/PatchForA.esp").is_file());
+
+        // Run 2: disable ModA while leaving ModB unchanged -> ModB must re-evaluate and drop PatchForA.esp.
+        fs::write(
+            &recipe,
+            "[pack]\nname='P'\n[[mod]]\nname='ModA'\nnexus=1\nenabled=false\n[[mod]]\nname='ModB'\nnexus=2\n",
+        )
+        .unwrap();
+        let (lock2, _) = plan(&recipe, &r).unwrap();
+        let rep2 = apply(&lock2, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        assert_eq!(rep2.installed, vec!["ModB"]);
+        assert!(!inst.mods_dir.join("ModB/PatchForA.esp").exists());
+        assert!(rep2.check.as_ref().unwrap().is_clean(), "{:?}", rep2.check);
+
+        // Run 3: second apply with same lock is a no-op.
+        let rep3 = apply(&lock2, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        assert!(rep3.installed.is_empty());
+        assert_eq!(rep3.up_to_date, vec!["ModB"]);
+
+        // Run 4: re-enabling ModA causes ModB to re-evaluate and restore PatchForA.esp.
+        let rep4 = apply(&lock1, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        assert_eq!(rep4.installed, vec!["ModB"]);
+        assert!(inst.mods_dir.join("ModB/PatchForA.esp").is_file());
+    }
+
+    #[test]
+    fn replaced_removed_mod_folder_is_treated_as_foreign() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a_zip = t.path().join("a.zip");
+        let b_zip = t.path().join("b.zip");
+        make_zip(&a_zip, &[("a.txt", b"a-v1")]);
+        make_zip(&b_zip, &[("b.txt", b"b-v1")]);
+
+        let mut r = FakeRemote::default();
+        r.add(1, "Mod A", vec![(11, "A", "a.zip", Some(a_zip))]);
+        r.add(2, "Mod B", vec![(21, "B", "b.zip", Some(b_zip))]);
+
+        let pack_a = t.path().join("pack-a.toml");
+        fs::write(&pack_a, "[pack]\nname='Pack A'\n[[mod]]\nname='Mod A'\nnexus=1\n").unwrap();
+        let pack_b = t.path().join("pack-b.toml");
+        fs::write(&pack_b, "[pack]\nname='Pack B'\n[[mod]]\nname='Mod B'\nnexus=2\n").unwrap();
+
+        let (lock_a, _) = plan(&pack_a, &r).unwrap();
+        let (lock_b, _) = plan(&pack_b, &r).unwrap();
+
+        apply(&lock_a, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        apply(&lock_b, &inst, &r, &Options::default(), &|_| {}).unwrap();
+
+        // User deletes Pip's old folder and replaces it with their own unrelated folder of the same name.
+        let mod_a = inst.mods_dir.join("Mod A");
+        fs::remove_dir_all(&mod_a).unwrap();
+        fs::create_dir_all(&mod_a).unwrap();
+        fs::write(mod_a.join("user_custom.txt"), b"do-not-overwrite").unwrap();
+
+        let err = apply(&lock_a, &inst, &r, &Options::default(), &|_| {}).unwrap_err().to_string();
+        assert!(err.contains("not installed by Pip"), "{err}");
+        assert_eq!(fs::read(mod_a.join("user_custom.txt")).unwrap(), b"do-not-overwrite");
+    }
+
+    #[test]
+    fn failed_game_root_rename_preserves_readonly_destination() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("source");
+        let target = t.path().join("target");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).unwrap();
+        FAIL_AT.with(|f| f.set("rename-after-readonly"));
+        let result = atomic_game_root_copy(&src, &target);
+        FAIL_AT.with(|f| f.set(""));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(fs::metadata(&target).unwrap().permissions().readonly());
+        crate::paths::clear_readonly(&target);
+    }
+
+    #[test]
+    fn cross_process_apply_blocks_apply_and_recovery() {
+        use std::time::{Duration, Instant};
+        if let Some(root) = std::env::var_os("PIP_LOCK_TEST_CHILD") {
+            let root = PathBuf::from(root);
+            let inst = instance(&root);
+            let zip = root.join("child.zip");
+            make_zip(&zip, &[("file.txt", b"data")]);
+            let mut remote = FakeRemote::default();
+            remote.add(3, "Example", vec![(31, "v1", "child.zip", Some(zip))]);
+            let recipe = root.join("child.toml");
+            fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='Example'\nnexus=3\n").unwrap();
+            let (lock, _) = plan(&recipe, &remote).unwrap();
+            apply(&lock, &inst, &remote, &Options::default(), &|_| {
+                fs::write(root.join("ready"), b"ready").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !root.join("release").exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(root.join("release").exists(), "parent timed out");
+            }).unwrap();
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "apply::tests::cross_process_apply_blocks_apply_and_recovery", "--nocapture"])
+            .env("PIP_LOCK_TEST_CHILD", t.path())
+            .spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !t.path().join("ready").exists() && Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() { panic!("child exited early: {status}"); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.path().join("ready").exists(), "child did not reach install");
+        let remote = FakeRemote::default();
+        let recipe = t.path().join("empty.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n").unwrap();
+        let (lock, _) = plan(&recipe, &remote).unwrap();
+        let apply_error = apply(&lock, &inst, &remote, &Options::default(), &|_| {}).unwrap_err().to_string();
+        let recover_error = recover_game_root_journal(&inst).unwrap_err().to_string();
+        fs::write(t.path().join("release"), b"release").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(apply_error.contains("operation"), "{apply_error}");
+        assert!(recover_error.contains("operation"), "{recover_error}");
+    }
+
+    #[test]
+    fn game_root_directory_collision_does_not_leave_journal() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let collision = inst.game_path.as_ref().unwrap().join("nvse_loader.exe");
+        fs::create_dir(&collision).unwrap();
+        fs::write(collision.join("keep"), b"safe").unwrap();
+        let zip = t.path().join("nvse.zip");
+        make_zip(&zip, &[("nvse_loader.exe", b"loader")]);
+        let mut remote = FakeRemote::default();
+        remote.add(3, "xNVSE", vec![(31, "v1", "nvse.zip", Some(zip))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n").unwrap();
+        let (lock, _) = plan(&recipe, &remote).unwrap();
+        assert!(apply(&lock, &inst, &remote, &Options::default(), &|_| {}).is_err());
+        assert!(!inst.pip_dir().join("pending-mod-install.json").exists());
+        assert_eq!(fs::read(collision.join("keep")).unwrap(), b"safe");
+    }
+
+    #[test]
+    fn game_root_journal_records_created_files_before_mutation() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let game = inst.game_path.clone().unwrap();
+
+        let v1_zip = t.path().join("nvse-v1.zip");
+        make_zip(&v1_zip, &[("nvse_loader.exe", b"loader-v1")]);
+        let mut r1 = FakeRemote::default();
+        r1.add(3, "xNVSE", vec![(31, "v1", "nvse-v1.zip", Some(v1_zip))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n").unwrap();
+        let (lock1, _) = plan(&recipe, &r1).unwrap();
+        apply(&lock1, &inst, &r1, &Options::default(), &|_| {}).unwrap();
+
+        // v2 overwrites nvse_loader.exe AND creates brand-new new_extra.dll.
+        let v2_zip = t.path().join("nvse-v2.zip");
+        make_zip(&v2_zip, &[("nvse_loader.exe", b"loader-v2"), ("new_extra.dll", b"brand-new")]);
+        let mut r2 = FakeRemote::default();
+        r2.add(3, "xNVSE", vec![(32, "v2", "nvse-v2.zip", Some(v2_zip))]);
+        let (lock2, _) = plan(&recipe, &r2).unwrap();
+        FAIL_AT.with(|f| f.set("simulated-crash"));
+        let res = apply(&lock2, &inst, &r2, &Options::default(), &|_| {});
+        FAIL_AT.with(|f| f.set(""));
+        assert!(res.is_err());
+
+        let journal = inst.pip_dir().join("pending-mod-install.json");
+        let jval: serde_json::Value = serde_json::from_str(&fs::read_to_string(&journal).unwrap()).unwrap();
+        let created = jval["created"].as_array().expect("journal must record newly created file paths");
+        assert!(
+            created.iter().any(|c| c["rel"].as_str() == Some("new_extra.dll")),
+            "journal missing created file new_extra.dll: {jval}"
+        );
+        let overwritten = jval["overwritten"].as_array().expect("journal must record overwritten file paths");
+        assert!(
+            overwritten.iter().any(|c| c["rel"].as_str() == Some("nvse_loader.exe")),
+            "journal missing overwritten file nvse_loader.exe: {jval}"
+        );
+        assert!(game.join("new_extra.dll").is_file());
+
+        // Recovery must restore overwritten files, remove newly created files, and clear the journal.
+        recover_game_root_journal(&inst).unwrap();
+        assert_eq!(fs::read(game.join("nvse_loader.exe")).unwrap(), b"loader-v1");
+        assert!(!game.join("new_extra.dll").exists(), "recovery must remove untracked newly created file");
+        assert!(!journal.exists());
+        assert!(State::load(&inst).is_ok());
+    }
+
+    #[test]
+    fn game_root_upgrade_removes_untouched_obsolete_file_and_protects_modified_or_shared_files() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let game = inst.game_path.clone().unwrap();
+
+        let v1_zip = t.path().join("nvse-v1.zip");
+        make_zip(
+            &v1_zip,
+            &[
+                ("nvse_loader.exe", b"loader-v1"),
+                ("obsolete_untouched.dll", b"old-untouched"),
+                ("obsolete_modified.dll", b"old-orig"),
+                ("shared.dll", b"shared-bytes"),
+            ],
+        );
+        let other_zip = t.path().join("other.zip");
+        make_zip(&other_zip, &[("shared.dll", b"shared-bytes"), ("other.dll", b"other")]);
+
+        let mut r1 = FakeRemote::default();
+        r1.add(3, "xNVSE", vec![(31, "v1", "nvse-v1.zip", Some(v1_zip))]);
+        r1.add(4, "OtherRoot", vec![(41, "other", "other.zip", Some(other_zip.clone()))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(
+            &recipe,
+            "[pack]\nname='P'\n\
+             [[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n\
+             [[mod]]\nname='OtherRoot'\nnexus=4\ntarget='game-root'\n",
+        )
+        .unwrap();
+        let (lock1, _) = plan(&recipe, &r1).unwrap();
+        apply(&lock1, &inst, &r1, &Options::default(), &|_| {}).unwrap();
+
+        // User edits obsolete_modified.dll before upgrading xNVSE.
+        fs::write(game.join("obsolete_modified.dll"), b"user-edited").unwrap();
+
+        // First test rollback when state.save fails: untouched obsolete file must be restored!
+        let v2_zip = t.path().join("nvse-v2.zip");
+        make_zip(&v2_zip, &[("nvse_loader.exe", b"loader-v2")]);
+        let mut r2 = FakeRemote::default();
+        r2.add(3, "xNVSE", vec![(32, "v2", "nvse-v2.zip", Some(v2_zip))]);
+        r2.add(4, "OtherRoot", vec![(41, "other", "other.zip", Some(other_zip))]);
+        let (lock2, _) = plan(&recipe, &r2).unwrap();
+
+        FAIL_AT.with(|f| f.set("state-save"));
+        let err = apply(&lock2, &inst, &r2, &Options::default(), &|_| {});
+        FAIL_AT.with(|f| f.set(""));
+        assert!(err.is_err());
+        assert_eq!(fs::read(game.join("nvse_loader.exe")).unwrap(), b"loader-v1");
+        assert_eq!(fs::read(game.join("obsolete_untouched.dll")).unwrap(), b"old-untouched");
+        assert_eq!(fs::read(game.join("obsolete_modified.dll")).unwrap(), b"user-edited");
+
+        // Now complete the upgrade cleanly.
+        let rep = apply(&lock2, &inst, &r2, &Options::default(), &|_| {}).unwrap();
+        assert!(!game.join("obsolete_untouched.dll").exists(), "untouched obsolete DLL must be removed on upgrade");
+        assert_eq!(
+            fs::read(game.join("obsolete_modified.dll")).unwrap(),
+            b"user-edited",
+            "user-modified obsolete file must never be deleted"
+        );
+        assert_eq!(
+            fs::read(game.join("shared.dll")).unwrap(),
+            b"shared-bytes",
+            "file still owned by another game-root mod must not be deleted"
+        );
+        assert!(
+            rep.notes.iter().any(|n| n.contains("obsolete_modified.dll")),
+            "expected note about skipped modified obsolete file: {:?}",
+            rep.notes
+        );
+    }
+
+    #[test]
+    fn user_replacement_before_pack_removal_is_never_marked_pip_owned() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a_zip = t.path().join("a.zip");
+        let b_zip = t.path().join("b.zip");
+        make_zip(&a_zip, &[("a.txt", b"a-v1")]);
+        make_zip(&b_zip, &[("b.txt", b"b-v1")]);
+
+        let mut r = FakeRemote::default();
+        r.add(1, "Mod A", vec![(11, "A", "a.zip", Some(a_zip))]);
+        r.add(2, "Mod B", vec![(21, "B", "b.zip", Some(b_zip))]);
+
+        let pack_a = t.path().join("pack-a.toml");
+        fs::write(&pack_a, "[pack]\nname='Pack A'\n[[mod]]\nname='Mod A'\nnexus=1\n").unwrap();
+        let pack_b = t.path().join("pack-b.toml");
+        fs::write(&pack_b, "[pack]\nname='Pack B'\n[[mod]]\nname='Mod B'\nnexus=2\n").unwrap();
+
+        let (lock_a, _) = plan(&pack_a, &r).unwrap();
+        let (lock_b, _) = plan(&pack_b, &r).unwrap();
+
+        apply(&lock_a, &inst, &r, &Options::default(), &|_| {}).unwrap();
+
+        // User replaces mods/Mod A BEFORE switching to Pack B (before Mod A leaves the pack).
+        let mod_a = inst.mods_dir.join("Mod A");
+        fs::remove_dir_all(&mod_a).unwrap();
+        fs::create_dir_all(&mod_a).unwrap();
+        fs::write(mod_a.join("user_before_removal.txt"), b"keep-me").unwrap();
+
+        // Switching to Pack B removes Mod A from the pack; it must NOT claim ownership of the user's replacement.
+        apply(&lock_b, &inst, &r, &Options::default(), &|_| {}).unwrap();
+
+        // Switching back to Pack A without --force must refuse to overwrite the user's folder.
+        let err = apply(&lock_a, &inst, &r, &Options::default(), &|_| {}).unwrap_err().to_string();
+        assert!(err.contains("not installed by Pip"), "{err}");
+        assert_eq!(fs::read(mod_a.join("user_before_removal.txt")).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn legacy_state_without_fomod_deps_migrates_and_reevaluates_fomod_dependents() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a_esp = plugin_bytes(true, &["FalloutNV.esm"]);
+        let a_zip = t.path().join("a.zip");
+        make_zip(&a_zip, &[("ModA.esm", &a_esp)]);
+        let plain_zip = t.path().join("plain.zip");
+        make_zip(&plain_zip, &[("textures/x.dds", b"tex")]);
+
+        let xml = r#"<config><installSteps><installStep name="S"><optionalFileGroups><group name="Patch" type="SelectAny">
+            <plugins order="Explicit">
+              <plugin name="For ModA"><description/><files><file source="patch.esp" destination="PatchForA.esp"/></files>
+                <typeDescriptor><dependencyType><defaultType name="Optional"/><patterns><pattern>
+                  <dependencies><fileDependency file="ModA.esm" state="Active"/></dependencies><type name="Recommended"/>
+                </pattern></patterns></dependencyType></typeDescriptor>
+              </plugin>
+            </plugins></group></optionalFileGroups></installStep></installSteps></config>"#;
+        let patch_esp = plugin_bytes(false, &["FalloutNV.esm", "ModA.esm"]);
+        let b_zip = t.path().join("b.zip");
+        make_zip(&b_zip, &[("fomod/ModuleConfig.xml", xml.as_bytes()), ("patch.esp", &patch_esp)]);
+
+        let mut r = FakeRemote::default();
+        r.add(1, "ModA", vec![(11, "ModA", "a.zip", Some(a_zip))]);
+        r.add(2, "ModB", vec![(21, "ModB", "b.zip", Some(b_zip))]);
+        r.add(3, "ModPlain", vec![(31, "ModPlain", "plain.zip", Some(plain_zip))]);
+
+        let recipe = t.path().join("pack.toml");
+        fs::write(
+            &recipe,
+            "[pack]\nname='P'\n\
+             [[mod]]\nname='ModA'\nnexus=1\n\
+             [[mod]]\nname='ModPlain'\nnexus=3\n\
+             [[mod]]\nname='ModB'\nnexus=2\n",
+        )
+        .unwrap();
+        let (lock1, _) = plan(&recipe, &r).unwrap();
+        apply(&lock1, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        assert!(inst.mods_dir.join("ModB/PatchForA.esp").is_file());
+
+        // Rewrite state.json to simulate a legacy Pip state before fomod_deps tracking existed.
+        let state_path = State::path(&inst);
+        let mut raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        for (_, rec) in raw["mods"].as_object_mut().unwrap() {
+            rec.as_object_mut().unwrap().remove("fomod_deps");
+            rec.as_object_mut().unwrap().remove("fomod_deps_tracked");
+        }
+        fs::write(&state_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        // Disable ModA: ModB must be detected and re-evaluated; ModPlain must NOT be reinstalled.
+        fs::write(
+            &recipe,
+            "[pack]\nname='P'\n\
+             [[mod]]\nname='ModA'\nnexus=1\nenabled=false\n\
+             [[mod]]\nname='ModPlain'\nnexus=3\n\
+             [[mod]]\nname='ModB'\nnexus=2\n",
+        )
+        .unwrap();
+        let (lock2, _) = plan(&recipe, &r).unwrap();
+        lock2.save(&crate::lock::lock_path(&recipe)).unwrap();
+
+        let pv = crate::view::pack(&recipe, Some(&inst), None).unwrap();
+        let mod_b_view = pv.mods.iter().find(|m| m.name == "ModB").unwrap();
+        assert_eq!(mod_b_view.status, crate::view::Status::Update, "view::pack must show ModB as Update");
+
+        let rep = apply(&lock2, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        assert_eq!(rep.installed, vec!["ModB"]);
+        assert_eq!(rep.up_to_date, vec!["ModPlain"]);
+        assert!(!inst.mods_dir.join("ModB/PatchForA.esp").exists());
+        assert!(rep.check.as_ref().unwrap().is_clean(), "{:?}", rep.check);
+
+        // Plain mod migrated silently to fomod_deps_tracked = true.
+        let migrated = State::load(&inst).unwrap();
+        assert!(migrated.mods["modplain"].fomod_deps_tracked);
+        assert!(migrated.mods["modb"].fomod_deps_tracked);
+    }
+
+    #[test]
+    fn needs_nexus_fetch_detects_uncached_fomod_dependency_reinstall() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let a_esp = plugin_bytes(true, &["FalloutNV.esm"]);
+        let a_zip = t.path().join("a.zip");
+        make_zip(&a_zip, &[("ModA.esm", &a_esp)]);
+
+        let xml = r#"<config><installSteps><installStep name="S"><optionalFileGroups><group name="Patch" type="SelectAny">
+            <plugins order="Explicit">
+              <plugin name="For ModA"><description/><files><file source="patch.esp" destination="PatchForA.esp"/></files>
+                <typeDescriptor><dependencyType><defaultType name="Optional"/><patterns><pattern>
+                  <dependencies><fileDependency file="ModA.esm" state="Active"/></dependencies><type name="Recommended"/>
+                </pattern></patterns></dependencyType></typeDescriptor>
+              </plugin>
+            </plugins></group></optionalFileGroups></installStep></installSteps></config>"#;
+        let patch_esp = plugin_bytes(false, &["FalloutNV.esm", "ModA.esm"]);
+        let b_zip = t.path().join("b.zip");
+        make_zip(&b_zip, &[("fomod/ModuleConfig.xml", xml.as_bytes()), ("patch.esp", &patch_esp)]);
+
+        let mut r = FakeRemote::default();
+        r.add(1, "ModA", vec![(11, "ModA", "a.zip", Some(a_zip))]);
+        r.add(2, "ModB", vec![(21, "ModB", "b.zip", Some(b_zip))]);
+
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='ModA'\nnexus=1\n[[mod]]\nname='ModB'\nnexus=2\n").unwrap();
+        let (lock1, _) = plan(&recipe, &r).unwrap();
+        apply(&lock1, &inst, &r, &Options::default(), &|_| {}).unwrap();
+
+        // Wipe Pip's cache so a FOMOD re-evaluation of ModB requires downloading from Nexus.
+        crate::paths::remove_dir_all_force(&inst.pip_dir().join("cache")).unwrap();
+
+        // Disable ModA while leaving ModB unchanged.
+        fs::write(
+            &recipe,
+            "[pack]\nname='P'\n[[mod]]\nname='ModA'\nnexus=1\nenabled=false\n[[mod]]\nname='ModB'\nnexus=2\n",
+        )
+        .unwrap();
+        let (lock2, _) = plan(&recipe, &r).unwrap();
+        let state = State::load(&inst).unwrap();
+        assert!(mod_up_to_date(&lock2.mods[1], &state, &inst), "fingerprint itself is unchanged");
+        assert!(
+            needs_nexus_fetch(&lock2, &state, &inst, None, false),
+            "needs_nexus_fetch must return true when uncached FOMOD mod needs dependency re-evaluation"
+        );
+
+        // Also when state.json is legacy (no fomod_deps_tracked) and cache is wiped.
+        let mut legacy_state = State::load(&inst).unwrap();
+        legacy_state.mods.get_mut("modb").unwrap().fomod_deps.clear();
+        legacy_state.mods.get_mut("modb").unwrap().fomod_deps_tracked = false;
+        assert!(
+            needs_nexus_fetch(&lock2, &legacy_state, &inst, None, false),
+            "legacy uncached FOMOD with now-missing master must also report needs_nexus_fetch = true"
+        );
+    }
+
+    #[test]
+    fn checked_recovery_rejects_a_changed_journal_without_mutation() {
+        use sha2::{Digest, Sha256};
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let zip = t.path().join("v.zip");
+        make_zip(&zip, &[("loader.exe", b"new")]);
+        let mut remote = FakeRemote::default();
+        remote.add(3, "xNVSE", vec![(31, "v", "v.zip", Some(zip))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n").unwrap();
+        let (lock, _) = plan(&recipe, &remote).unwrap();
+        FAIL_AT.with(|f| f.set("simulated-crash"));
+        assert!(apply(&lock, &inst, &remote, &Options::default(), &|_| {}).is_err());
+        FAIL_AT.with(|f| f.set(""));
+        let path = inst.pip_dir().join("pending-mod-install.json");
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&inst).unwrap());
+        hash.update(fs::read(&path).unwrap());
+        let identity: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(b' ');
+        fs::write(&path, bytes).unwrap();
+        assert!(recover_game_root_journal_checked(&inst, &identity).is_err());
+        assert!(path.exists());
+        assert_eq!(fs::read(inst.game_path.as_ref().unwrap().join("loader.exe")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn interrupted_game_root_copy_never_leaves_partial_destination() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("source");
+        fs::write(&src, b"complete payload").unwrap();
+        let target = t.path().join("target");
+        let journal: GameRootJournal = serde_json::from_value(serde_json::json!({
+            "kind": "game-root", "mod": "mod", "target": t.path(),
+            "rollback_dir": t.path().join("rollback"), "new_fingerprint": "new", "instructions": "test"
+        })).unwrap();
+        let plan = GameRootPlan { sources: vec![("target".into(), src, target.clone())], journal, notes: vec![] };
+        for point in ["copy-interrupted", "copy-before-rename"] {
+            for existing in [false, true] {
+                if existing { fs::write(&target, b"old user content").unwrap(); }
+                else if target.exists() { fs::remove_file(&target).unwrap(); }
+                FAIL_AT.with(|f| f.set(point));
+                assert!(execute_game_root(&plan).is_err());
+                FAIL_AT.with(|f| f.set(""));
+                if existing { assert_eq!(fs::read(&target).unwrap(), b"old user content"); }
+                else { assert!(!target.exists()); }
+            }
+        }
+    }
+
+    #[test]
+    fn modified_managed_folder_upgrade_requires_explicit_replacement() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='Mod'\nnexus=3\n").unwrap();
+        let v1 = t.path().join("v1.zip");
+        make_zip(&v1, &[("a.txt", b"old")]);
+        let mut r1 = FakeRemote::default();
+        r1.add(3, "Mod", vec![(31, "v1", "v1.zip", Some(v1))]);
+        let (lock1, _) = plan(&recipe, &r1).unwrap();
+        apply(&lock1, &inst, &r1, &Options::default(), &|_| {}).unwrap();
+        fs::write(inst.mods_dir.join("Mod/user.txt"), b"user").unwrap();
+        let v2 = t.path().join("v2.zip");
+        make_zip(&v2, &[("a.txt", b"new")]);
+        let mut r2 = FakeRemote::default();
+        r2.add(3, "Mod", vec![(32, "v2", "v2.zip", Some(v2))]);
+        let (lock2, _) = plan(&recipe, &r2).unwrap();
+        let err = apply(&lock2, &inst, &r2, &Options::default(), &|_| {}).unwrap_err().to_string();
+        assert!(err.contains("modified"), "{err}");
+        assert_eq!(fs::read(inst.mods_dir.join("Mod/user.txt")).unwrap(), b"user");
+        assert_eq!(fs::read(inst.mods_dir.join("Mod/a.txt")).unwrap(), b"old");
+        let opts = Options { replace_foreign: true, ..Options::default() };
+        let report = apply(&lock2, &inst, &r2, &opts, &|_| {}).unwrap();
+        assert_eq!(fs::read(inst.mods_dir.join("Mod/a.txt")).unwrap(), b"new");
+        let backup_root = inst.mods_dir.parent().unwrap().join(".pip-mod-backups");
+        assert!(fs::read_dir(backup_root).unwrap().any(|entry|
+            entry.ok().is_some_and(|e| fs::read(e.path().join("user.txt")).ok().as_deref() == Some(b"user"))));
+        assert!(report.notes.iter().any(|n| n.contains("previous folder moved")));
+    }
+
+    #[test]
+    fn legacy_uncached_installer_is_not_assumed_up_to_date() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let zip = t.path().join("v.zip");
+        make_zip(&zip, &[("texture.dds", b"data")]);
+        let mut remote = FakeRemote::default();
+        remote.add(3, "Mod", vec![(31, "v", "v.zip", Some(zip))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='Mod'\nnexus=3\n").unwrap();
+        let (lock, _) = plan(&recipe, &remote).unwrap();
+        apply(&lock, &inst, &remote, &Options::default(), &|_| {}).unwrap();
+        let mut state = State::load(&inst).unwrap();
+        state.mods.get_mut("mod").unwrap().fomod_deps_tracked = false;
+        crate::paths::remove_dir_all_force(&inst.pip_dir().join("cache")).unwrap();
+        assert!(stale_fomod_mods(&lock, &state, &inst, None, false).contains("mod"));
+    }
+
+    #[test]
+    fn game_root_recovery_after_saved_state_keeps_files_and_record_consistent() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let game = inst.game_path.clone().unwrap();
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n").unwrap();
+        let v1 = t.path().join("v1.zip");
+        make_zip(&v1, &[("loader.exe", b"old")]);
+        let mut r1 = FakeRemote::default();
+        r1.add(3, "xNVSE", vec![(31, "v1", "v1.zip", Some(v1))]);
+        let (lock1, _) = plan(&recipe, &r1).unwrap();
+        apply(&lock1, &inst, &r1, &Options::default(), &|_| {}).unwrap();
+        let v2 = t.path().join("v2.zip");
+        make_zip(&v2, &[("loader.exe", b"new")]);
+        let mut r2 = FakeRemote::default();
+        r2.add(3, "xNVSE", vec![(32, "v2", "v2.zip", Some(v2))]);
+        let (lock2, _) = plan(&recipe, &r2).unwrap();
+        FAIL_AT.with(|f| f.set("game-root-after-save"));
+        let result = apply(&lock2, &inst, &r2, &Options::default(), &|_| {});
+        FAIL_AT.with(|f| f.set(""));
+        assert!(result.is_err());
+        FAIL_AT.with(|f| f.set("recovery-clear-journal"));
+        assert!(recover_game_root_journal(&inst).is_err());
+        FAIL_AT.with(|f| f.set(""));
+        let pending = inspect_pending_install(&inst).unwrap().unwrap();
+        assert!(pending.recoverable, "{:?}", pending.conflicts);
+        assert!(pending.rollback_dir.unwrap().join("loader.exe").exists());
+        recover_game_root_journal(&inst).unwrap();
+        let state = State::load(&inst).unwrap();
+        assert_eq!(fs::read(game.join("loader.exe")).unwrap(), b"old");
+        assert_eq!(state.mods["xnvse"].fingerprint, lock1.mods[0].fingerprint());
+    }
+
+    #[test]
+    fn game_root_recovery_protects_user_edited_files_and_verifies_restoration() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let game = inst.game_path.clone().unwrap();
+
+        let v1_zip = t.path().join("nvse-v1.zip");
+        make_zip(&v1_zip, &[("nvse_loader.exe", b"loader-v1"), ("old.dll", b"old-v1")]);
+        let mut r1 = FakeRemote::default();
+        r1.add(3, "xNVSE", vec![(31, "v1", "nvse-v1.zip", Some(v1_zip))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='xNVSE'\nnexus=3\ntarget='game-root'\n").unwrap();
+        let (lock1, _) = plan(&recipe, &r1).unwrap();
+        apply(&lock1, &inst, &r1, &Options::default(), &|_| {}).unwrap();
+
+        // v2 overwrites nvse_loader.exe, creates new_extra.dll, and removes untouched old.dll.
+        let v2_zip = t.path().join("nvse-v2.zip");
+        make_zip(&v2_zip, &[("nvse_loader.exe", b"loader-v2"), ("new_extra.dll", b"new-v2")]);
+        let mut r2 = FakeRemote::default();
+        r2.add(3, "xNVSE", vec![(32, "v2", "nvse-v2.zip", Some(v2_zip))]);
+        let (lock2, _) = plan(&recipe, &r2).unwrap();
+        FAIL_AT.with(|f| f.set("simulated-crash"));
+        let res = apply(&lock2, &inst, &r2, &Options::default(), &|_| {});
+        FAIL_AT.with(|f| f.set(""));
+        assert!(res.is_err());
+        assert!(!game.join("old.dll").exists());
+
+        // Case A: user edited the newly created file after the crash -> inspect & recovery MUST fail closed.
+        fs::write(game.join("new_extra.dll"), b"user-edited-new").unwrap();
+        let inspected_a = inspect_pending_install(&inst).unwrap().unwrap();
+        assert!(!inspected_a.recoverable);
+        assert!(inspected_a.conflicts.iter().any(|c| c.contains("new_extra.dll")));
+        let err_a = recover_game_root_journal(&inst).unwrap_err().to_string();
+        assert!(err_a.contains("new_extra.dll") && err_a.contains("conflict"), "{err_a}");
+        assert_eq!(fs::read(game.join("new_extra.dll")).unwrap(), b"user-edited-new");
+        assert!(inst.pip_dir().join("pending-mod-install.json").exists());
+
+        // Case B: user edited the overwritten file after the crash -> recovery MUST fail closed and keep it.
+        fs::write(game.join("new_extra.dll"), b"new-v2").unwrap();
+        fs::write(game.join("nvse_loader.exe"), b"user-patched-exe").unwrap();
+        let err_b = recover_game_root_journal(&inst).unwrap_err().to_string();
+        assert!(err_b.contains("nvse_loader.exe") && err_b.contains("conflict"), "{err_b}");
+        assert_eq!(fs::read(game.join("nvse_loader.exe")).unwrap(), b"user-patched-exe");
+
+        // Case C: user placed a custom file where old.dll was removed -> recovery MUST fail closed.
+        fs::write(game.join("nvse_loader.exe"), b"loader-v2").unwrap();
+        fs::write(game.join("old.dll"), b"user-custom-old").unwrap();
+        let err_c = recover_game_root_journal(&inst).unwrap_err().to_string();
+        assert!(err_c.contains("old.dll") && err_c.contains("conflict"), "{err_c}");
+        assert_eq!(fs::read(game.join("old.dll")).unwrap(), b"user-custom-old");
+
+        // Case D: once conflicts are resolved, inspect shows recoverable and recovery verifies exact restoration.
+        fs::remove_file(game.join("old.dll")).unwrap();
+        let inspected_ok = inspect_pending_install(&inst).unwrap().unwrap();
+        assert!(inspected_ok.recoverable && inspected_ok.conflicts.is_empty());
+        let rep = recover_game_root_journal(&inst).unwrap();
+        assert_eq!(rep.mod_name, "xNVSE");
+        assert!(rep.restored.contains(&"nvse_loader.exe".to_string()));
+        assert!(rep.restored.contains(&"old.dll".to_string()));
+        assert_eq!(rep.removed, vec!["new_extra.dll"]);
+        assert_eq!(fs::read(game.join("nvse_loader.exe")).unwrap(), b"loader-v1");
+        assert_eq!(fs::read(game.join("old.dll")).unwrap(), b"old-v1");
+        assert!(!game.join("new_extra.dll").exists());
+        assert!(!inst.pip_dir().join("pending-mod-install.json").exists());
+        assert!(inspect_pending_install(&inst).unwrap().is_none());
     }
 }

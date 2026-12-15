@@ -127,6 +127,15 @@ export function setVoiceModel(id) {
   voice.modelReady = false;
   voice.device = null;
   voice.downloadProgress = 0;
+  // Drop any idle warmup worker so an in-flight download of the old model does not block the new one.
+  if (worker && pending.size === 0) {
+    try {
+      worker.terminate();
+    } catch {
+      // Ignore termination failures.
+    }
+    worker = null;
+  }
   try {
     localStorage.setItem(STORAGE_KEY, next);
   } catch {
@@ -281,12 +290,15 @@ export async function startRecording(onAutoStop = null) {
       if (audioCtx.state === "suspended") {
         await audioCtx.resume().catch(() => {});
       }
+      if (mySeq !== sessionSeq || !stream || !audioCtx) return;
       const source = audioCtx.createMediaStreamSource(stream);
       analyser = audioCtx.createAnalyser();
       analyser.fftSize = 256;
       source.connect(analyser);
       timeData = new Uint8Array(analyser.fftSize);
     }
+
+    if (mySeq !== sessionSeq || !stream) return;
 
     const mimeType = pickMimeType();
     chunks = [];

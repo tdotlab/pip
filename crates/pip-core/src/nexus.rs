@@ -328,11 +328,14 @@ fn encode_url(url: &str) -> String {
 }
 
 fn resolve_redirect(base: &str, location: &str) -> Result<String> {
-    if location.starts_with("https://") || location.starts_with("http://") {
-        return Ok(location.to_string());
+    if location.as_bytes().get(..8).is_some_and(|b| b.eq_ignore_ascii_case(b"https://")) {
+        return Ok(format!("https://{}", &location[8..]));
+    }
+    if location.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"http://")) {
+        return Ok(format!("http://{}", &location[7..]));
     }
     let after_scheme = base.strip_prefix("https://").ok_or_else(|| anyhow!("invalid base URL: {base}"))?;
-    let origin_end = after_scheme.find('/').map(|i| "https://".len() + i).unwrap_or(base.len());
+    let origin_end = after_scheme.find(['/', '?', '#']).map(|i| "https://".len() + i).unwrap_or(base.len());
     let origin = &base[..origin_end];
     if location.starts_with("//") {
         return Ok(format!("https:{location}"));
@@ -340,8 +343,20 @@ fn resolve_redirect(base: &str, location: &str) -> Result<String> {
     if location.starts_with('/') {
         return Ok(format!("{origin}{location}"));
     }
-    let path_end = base.split(['?', '#']).next().unwrap_or(base).rfind('/').unwrap_or(origin_end);
-    Ok(format!("{}/{location}", &base[..path_end]))
+    let base_no_fragment = base.split('#').next().unwrap_or(base);
+    let base_no_query = base_no_fragment.split('?').next().unwrap_or(base_no_fragment);
+    if location.is_empty() {
+        return Ok(base_no_fragment.to_string());
+    }
+    if location.starts_with('#') {
+        return Ok(format!("{base_no_fragment}{location}"));
+    }
+    if location.starts_with('?') {
+        return Ok(format!("{base_no_query}{location}"));
+    }
+    let path_part = &base_no_query[origin_end.min(base_no_query.len())..];
+    let dir_end = path_part.rfind('/').map(|i| origin_end + i).unwrap_or(origin_end);
+    Ok(format!("{}/{location}", &base_no_query[..dir_end]))
 }
 
 /// Plain download, also used for non-Nexus `url` sources.
@@ -427,16 +442,91 @@ pub fn download(
     stream_res
 }
 
+#[derive(Debug, Default)]
+struct PublicOnlyResolver<R = ureq::unversioned::resolver::DefaultResolver>(R);
+
+impl<R: ureq::unversioned::resolver::Resolver> ureq::unversioned::resolver::Resolver for PublicOnlyResolver<R> {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.0.resolve(uri, config, timeout)?;
+        // Permit resolving a user-configured proxy itself (e.g. local or corporate proxy).
+        if config.proxy().is_some_and(|p| p.uri() == uri) {
+            return Ok(addrs);
+        }
+        for addr in &addrs {
+            if crate::recipe::is_disallowed_ip(addr.ip()) {
+                return Err(ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing connection to disallowed address {}", addr.ip()),
+                )));
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+#[derive(Debug, Default)]
+struct PublicOnlyConnector(ureq::unversioned::transport::DefaultConnector);
+
+impl ureq::unversioned::transport::Connector<()> for PublicOnlyConnector {
+    type Out = Box<dyn ureq::unversioned::transport::Transport>;
+
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<()>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        // A proxy can resolve hostnames independently of our resolver, so a
+        // local DNS check cannot prevent rebinding. Only a public IP literal
+        // pins the target for a proxied request. Direct requests still use the
+        // public-only resolver below.
+        if let Some(proxy) = details.config.proxy()
+            && !proxy.is_no_proxy(details.uri)
+        {
+            let host = details.uri.host().unwrap_or("").trim_start_matches('[').trim_end_matches(']');
+            let ip = host.parse::<std::net::IpAddr>().map_err(|_| {
+                ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing proxied hostname: the proxy can resolve it to a private address; configure NO_PROXY for trusted direct downloads",
+                ))
+            })?;
+            if crate::recipe::is_disallowed_ip(ip) {
+                return Err(ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing connection to disallowed address {ip}"),
+                )));
+            }
+        }
+        self.0.connect(details, chained)
+    }
+}
+
+/// Build an HTTP agent whose resolver and connector block connections when a
+/// target host resolves to a private, loopback, link-local, CGNAT, or multicast
+/// address (including across HTTP CONNECT proxies), while still permitting a
+/// user-configured proxy itself to live on a local/private address.
+pub fn public_only_agent(config: ureq::config::Config) -> ureq::Agent {
+    ureq::Agent::with_parts(
+        config,
+        PublicOnlyConnector::default(),
+        PublicOnlyResolver(ureq::unversioned::resolver::DefaultResolver::default()),
+    )
+}
+
 pub fn plain_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_recv_body(Some(Duration::from_secs(1800)))
         .max_redirects(0)
         .http_status_as_error(false)
         .user_agent(format!("{}/{}", crate::APP_NAME, crate::APP_VERSION))
-        .build()
-        .into()
+        .build();
+    public_only_agent(config)
 }
 
 fn parse_search(data: &serde_json::Value) -> Result<Vec<SearchHit>> {
@@ -598,5 +688,229 @@ mod tests {
             serde_json::json!({"mods": {"nodes": [{"modId": 58277, "name": "JIP LN NVSE Plugin", "endorsements": 9}]}});
         let hits = parse_search(&data).unwrap();
         assert_eq!(hits[0].mod_id, 58277);
+    }
+
+    #[test]
+    fn resolve_redirect_handles_root_urls_queries_and_case_schemes() {
+        assert_eq!(resolve_redirect("https://example.com", "mod.zip").unwrap(), "https://example.com/mod.zip");
+        assert_eq!(
+            resolve_redirect("https://example.com?next=a/b", "/dl/mod.zip").unwrap(),
+            "https://example.com/dl/mod.zip"
+        );
+        assert_eq!(
+            resolve_redirect("https://example.com/a/b.html?x=1/2", "mod.zip").unwrap(),
+            "https://example.com/a/mod.zip"
+        );
+        assert_eq!(
+            resolve_redirect("https://example.com/a", "HTTPS://cdn.example/mod.zip").unwrap(),
+            "https://cdn.example/mod.zip"
+        );
+        let downgrade = resolve_redirect("https://example.com/a", "HTTP://cdn.example/mod.zip").unwrap();
+        assert!(crate::recipe::validate_url(&downgrade).is_err(), "HTTP downgrade must be rejected: {downgrade}");
+    }
+
+    #[test]
+    fn resolve_redirect_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(resolve_redirect("https://example.com/a/b", "ééééé").unwrap(), "https://example.com/a/ééééé");
+        assert_eq!(resolve_redirect("https://example.com/a/b", "🔥🔥🔥").unwrap(), "https://example.com/a/🔥🔥🔥");
+        assert_eq!(resolve_redirect("https://example.com/a/b", "éééé").unwrap(), "https://example.com/a/éééé");
+    }
+
+    #[test]
+    fn plain_agent_blocks_hostname_resolving_to_loopback_before_connecting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = connected.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(400) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let err = plain_agent().get(&format!("http://localhost:{port}/mod.zip")).call().unwrap_err();
+        server.join().unwrap();
+        assert!(!connected.load(std::sync::atomic::Ordering::SeqCst), "agent connected to loopback!");
+        assert!(err.to_string().contains("disallowed address"), "{err}");
+    }
+
+    #[test]
+    fn public_only_resolver_blocks_private_dns_records_and_allows_public_or_proxy() {
+        use std::net::SocketAddr;
+        use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+        use ureq::unversioned::transport::NextTimeout;
+
+        #[derive(Debug)]
+        struct FixedResolver(Vec<SocketAddr>);
+        impl Resolver for FixedResolver {
+            fn resolve(
+                &self,
+                _uri: &ureq::http::Uri,
+                _config: &ureq::config::Config,
+                _timeout: NextTimeout,
+            ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+                let mut out = self.empty();
+                for addr in &self.0 {
+                    out.push(*addr);
+                }
+                Ok(out)
+            }
+        }
+
+        let target: ureq::http::Uri = "https://cdn.example.com/mod.zip".parse().unwrap();
+        let cfg = ureq::config::Config::default();
+
+        // Any private/loopback/link-local/CGNAT/ULA/IPv4-mapped address must be rejected.
+        for bad in [
+            vec!["10.0.0.5:443".parse().unwrap()],
+            vec!["169.254.169.254:443".parse().unwrap()],
+            vec!["100.64.0.1:443".parse().unwrap()],
+            vec!["[fd00::1]:443".parse().unwrap()],
+            vec!["[::ffff:127.0.0.1]:443".parse().unwrap()],
+            // Dual-record response mixing public and private IPs must fail closed.
+            vec!["93.184.216.34:443".parse().unwrap(), "192.168.1.1:443".parse().unwrap()],
+        ] {
+            let resolver = PublicOnlyResolver(FixedResolver(bad));
+            let err = resolver.resolve(&target, &cfg, NextTimeout::default()).unwrap_err();
+            assert!(err.to_string().contains("disallowed address"), "{err}");
+        }
+
+        // Public IP succeeds and returns the exact pinned SocketAddr.
+        let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let resolver = PublicOnlyResolver(FixedResolver(vec![public]));
+        let got = resolver.resolve(&target, &cfg, NextTimeout::default()).unwrap();
+        assert_eq!(&*got, &[public]);
+
+        // A user-configured local proxy URI is permitted to resolve to loopback.
+        let proxy = ureq::Proxy::new("http://127.0.0.1:8080").unwrap();
+        let proxy_uri = proxy.uri().clone();
+        let proxy_cfg = ureq::Agent::config_builder().proxy(Some(proxy)).build();
+        let proxy_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let proxy_resolver = PublicOnlyResolver(FixedResolver(vec![proxy_addr]));
+        let got_proxy = proxy_resolver.resolve(&proxy_uri, &proxy_cfg, NextTimeout::default()).unwrap();
+        assert_eq!(&*got_proxy, &[proxy_addr]);
+    }
+
+    #[test]
+    fn resolve_redirect_preserves_path_for_query_and_fragment_only_locations() {
+        assert_eq!(
+            resolve_redirect("https://cdn.example.com/files/mod.zip?token=old", "?token=new").unwrap(),
+            "https://cdn.example.com/files/mod.zip?token=new"
+        );
+        assert_eq!(
+            resolve_redirect("https://cdn.example.com/files/mod.zip", "?dl=1").unwrap(),
+            "https://cdn.example.com/files/mod.zip?dl=1"
+        );
+        assert_eq!(
+            resolve_redirect("https://cdn.example.com/files/mod.zip?dl=1", "#part").unwrap(),
+            "https://cdn.example.com/files/mod.zip?dl=1#part"
+        );
+        assert_eq!(
+            resolve_redirect("https://cdn.example.com/files/mod.zip?dl=1#old", "").unwrap(),
+            "https://cdn.example.com/files/mod.zip?dl=1"
+        );
+    }
+
+    #[test]
+    fn public_only_agent_blocks_connect_proxy_bypass_to_loopback_target() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(500) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{port}")).unwrap();
+        let cfg = ureq::Agent::config_builder()
+            .proxy(Some(proxy))
+            .timeout_global(Some(Duration::from_secs(2)))
+            .max_redirects(0)
+            .build();
+        let agent = public_only_agent(cfg);
+
+        // Target hostname resolving to loopback: must fail closed BEFORE contacting the proxy!
+        let err = agent.get("https://localhost:443/secret.zip").call().unwrap_err();
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "CONNECT proxy was contacted for a loopback target (bypass!): {err}"
+        );
+
+        // Even when local DNS returns a public IP, an HTTP CONNECT proxy performs its own
+        // remote DNS lookup (DNS rebind risk) and cannot pin the destination IP end-to-end:
+        // hostname targets through an HTTP proxy MUST fail closed with an actionable error!
+        #[derive(Debug)]
+        struct SplitResolver {
+            proxy_addr: std::net::SocketAddr,
+            public_addr: std::net::SocketAddr,
+        }
+        impl ureq::unversioned::resolver::Resolver for SplitResolver {
+            fn resolve(
+                &self,
+                uri: &ureq::http::Uri,
+                config: &ureq::config::Config,
+                _timeout: ureq::unversioned::transport::NextTimeout,
+            ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+                let mut out = self.empty();
+                if config.proxy().is_some_and(|p| p.uri() == uri) {
+                    out.push(self.proxy_addr);
+                } else {
+                    out.push(self.public_addr);
+                }
+                Ok(out)
+            }
+        }
+        let proxy2 = ureq::Proxy::new(&format!("http://127.0.0.1:{port}")).unwrap();
+        let cfg2 = ureq::Agent::config_builder()
+            .proxy(Some(proxy2))
+            .timeout_global(Some(Duration::from_secs(2)))
+            .max_redirects(0)
+            .build();
+        let host_agent = ureq::Agent::with_parts(
+            cfg2,
+            PublicOnlyConnector::default(),
+            PublicOnlyResolver(SplitResolver {
+                proxy_addr: format!("127.0.0.1:{port}").parse().unwrap(),
+                public_addr: "93.184.216.34:443".parse().unwrap(),
+            }),
+        );
+        let err_host = host_agent.get("https://cdn.example.com/mod.zip").call().unwrap_err();
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "HTTP CONNECT proxy must fail closed for hostname targets to prevent DNS rebinding: {err_host}"
+        );
+        assert!(err_host.to_string().contains("NO_PROXY"), "expected actionable error: {err_host}");
+
+        // Private IP literal through HTTP CONNECT proxy must also fail closed.
+        let err_priv = host_agent.get("https://127.0.0.1:443/mod.zip").call().unwrap_err();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(err_priv.to_string().contains("disallowed address"), "{err_priv}");
+
+        // A literal public IP target (no proxy-side DNS lookup possible) IS provably pinned and allowed.
+        let err_pub_ip = host_agent.get("https://93.184.216.34:443/mod.zip").call().unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "provably pinned public IP literal should reach proxy: {err_pub_ip}"
+        );
     }
 }

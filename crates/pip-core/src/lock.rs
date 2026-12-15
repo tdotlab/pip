@@ -182,7 +182,7 @@ impl Lock {
     }
 
     pub fn total_download_bytes(&self) -> u64 {
-        self.mods.iter().map(LockedMod::download_bytes).sum()
+        self.mods.iter().filter(|m| m.enabled).map(LockedMod::download_bytes).sum()
     }
 }
 
@@ -279,6 +279,28 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote, previous: Opti
         why: m.why.clone(),
         warnings: Vec::new(),
     };
+    if !m.enabled {
+        if let Some(old) = previous {
+            if old.nexus_mod == m.nexus {
+                lm.nexus_name = old.nexus_name.clone();
+                lm.version = old.version.clone();
+                lm.author = old.author.clone();
+            }
+            if let Some(a) = &m.archive
+                && crate::paths::check_relative(a).is_ok()
+                && !crate::paths::components(a).is_empty()
+                && old.files.len() == 1
+                && let Some(file) = old.files.first()
+                && file.sha256.is_some()
+                && canonicalize_missing(&recipe_dir.join(a))
+                    .as_deref()
+                    .is_some_and(|r| file.local.as_deref().is_some_and(|prev| same_local_path(prev, r)))
+            {
+                lm.files.push(file.clone());
+            }
+        }
+        return Ok(lm);
+    }
     if let Some(id) = m.nexus {
         let info = remote.mod_info(id)?;
         if !info.available {
@@ -595,5 +617,48 @@ why = \"x\"
         std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='A'\narchive='\\\\\\\\attacker\\\\share\\\\x.zip'\n")
             .unwrap();
         assert!(plan(&recipe, &FakeRemote::default()).is_err());
+    }
+
+    #[test]
+    fn disabled_mods_do_not_require_nexus_or_local_archive_during_plan() {
+        let t = tempfile::tempdir().unwrap();
+        let recipe = t.path().join("pack.toml");
+        std::fs::write(
+            &recipe,
+            "[pack]\nname='P'\n\
+             [[mod]]\nname='GoneNexus'\nnexus=404\nenabled=false\n\
+             [[mod]]\nname='MissingLocal'\narchive='gone.zip'\nenabled=false\n",
+        )
+        .unwrap();
+        let (lock, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        assert_eq!(lock.mods.len(), 2);
+        assert!(lock.mods.iter().all(|m| !m.enabled && m.files.is_empty()));
+    }
+
+    #[test]
+    fn disabling_and_reenabling_local_mod_preserves_digest_when_archive_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let archive = t.path().join("local.zip");
+        std::fs::write(&archive, b"local-archive-bytes").unwrap();
+        let recipe = t.path().join("pack.toml");
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='Local'\narchive='local.zip'\n").unwrap();
+
+        let (lock1, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        let original = lock1.mods[0].files[0].clone();
+        lock1.save(&lock_path(&recipe)).unwrap();
+
+        // Source archive disappears, then the user disables and plans the pack.
+        std::fs::remove_file(&archive).unwrap();
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='Local'\narchive='local.zip'\nenabled=false\n")
+            .unwrap();
+        let (lock2, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        assert_eq!(lock2.total_download_bytes(), 0);
+        lock2.save(&lock_path(&recipe)).unwrap();
+
+        // Re-enabling later must still succeed using the preserved digest.
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='Local'\narchive='local.zip'\nenabled=true\n")
+            .unwrap();
+        let (lock3, _) = plan(&recipe, &FakeRemote::default()).unwrap();
+        assert_eq!(lock3.mods[0].files, vec![original]);
     }
 }

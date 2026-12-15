@@ -26,6 +26,8 @@ pub fn run() {
             pack::set_enabled,
             pack::mark_step,
             pack::install,
+            pack::pending_recovery,
+            pack::recover_pending,
             pack::play,
             pack::open_folder,
             pack::folders,

@@ -129,6 +129,14 @@ enum Cmd {
         #[arg(long)]
         ignore_running: bool,
     },
+    /// Inspect or explicitly recover an interrupted game-root installation.
+    Recover {
+        #[arg(long, env = "PIP_MO2_INSTANCE")]
+        instance: Option<String>,
+        /// Confirm and perform the recovery (without --confirm, only inspects and changes nothing).
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -386,7 +394,7 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Plan { recipe } => {
             let parsed = Recipe::load(&recipe)?;
-            let needs_nexus = parsed.mods.iter().any(|m| m.nexus.is_some());
+            let needs_nexus = parsed.mods.iter().any(|m| m.enabled && m.nexus.is_some());
             let (l, warnings, limits) = if needs_nexus {
                 let n = Nexus::from_config()?;
                 let (l, warnings) = lock::plan(&recipe, &n)?;
@@ -438,19 +446,8 @@ fn run(cli: Cli) -> Result<i32> {
             let inst = Instance::find(instance.as_deref())?;
             let opts = Options { profile, dry_run, force, ignore_running, replace_foreign, partial: false };
             let state = apply::State::load(&inst).unwrap_or_default();
-            let needs_nexus = !dry_run
-                && l.mods.iter().any(|m| {
-                    if !m.enabled || m.target == pip_core::recipe::Target::Manual {
-                        return false;
-                    }
-                    let fp = m.fingerprint();
-                    let up_to_date = state.mods.get(&m.name.to_lowercase()).is_some_and(|r| r.fingerprint == fp)
-                        && (m.target == pip_core::recipe::Target::GameRoot || inst.mods_dir.join(&m.name).is_dir());
-                    if up_to_date {
-                        return false;
-                    }
-                    m.files.iter().any(|f| f.file_id.is_some() && !apply::archive_cached(m, f, &inst))
-                });
+            let needs_nexus =
+                !dry_run && apply::needs_nexus_fetch(&l, &state, &inst, opts.profile.as_deref(), opts.partial);
             let report = if needs_nexus {
                 let n = Nexus::from_config()?;
                 apply::apply(&l, &inst, &n, &opts, &|m| eprintln!("{m}"))?
@@ -540,6 +537,49 @@ fn run(cli: Cli) -> Result<i32> {
                 return Ok(2);
             }
         }
+        Cmd::Recover { instance, confirm } => {
+            let inst = Instance::find(instance.as_deref())?;
+            if confirm {
+                let rep = apply::recover_game_root_journal(&inst)?;
+                out(json, &rep, || {
+                    let mut s = format!("Recovered interrupted game-folder install of {}.\n", rep.mod_name);
+                    if !rep.restored.is_empty() {
+                        s += &format!("  Restored ({}): {}\n", rep.restored.len(), rep.restored.join(", "));
+                    }
+                    if !rep.removed.is_empty() {
+                        s += &format!("  Removed newly created ({}): {}\n", rep.removed.len(), rep.removed.join(", "));
+                    }
+                    s += "  Verified on-disk state and cleared the recovery journal.\n";
+                    s
+                })?;
+            } else {
+                let pending = apply::inspect_pending_install(&inst)?;
+                out(json, &pending, || match &pending {
+                    None => "No interrupted installation needs recovery.\n".into(),
+                    Some(p) => {
+                        let mut s = format!("{}\n", p.message);
+                        if !p.overwritten.is_empty() || !p.removed.is_empty() {
+                            let all: Vec<&str> =
+                                p.overwritten.iter().chain(p.removed.iter()).map(String::as_str).collect();
+                            s += &format!("  Would restore ({}): {}\n", all.len(), all.join(", "));
+                        }
+                        if !p.created.is_empty() {
+                            s += &format!("  Would remove newly created ({}): {}\n", p.created.len(), p.created.join(", "));
+                        }
+                        for c in &p.conflicts {
+                            s += &format!("  CONFLICT: {c}\n");
+                        }
+                        if p.recoverable {
+                            s += "  Run `pipmod recover --confirm` to perform this recovery.\n";
+                        }
+                        s
+                    }
+                })?;
+                if pending.is_some() {
+                    return Ok(2);
+                }
+            }
+        }
     }
     Ok(0)
 }
@@ -614,5 +654,13 @@ mod tests {
         assert_eq!(m["Version"], vec!["Full"]);
         assert_eq!(m["Main/Extras"], vec!["A", "B"]);
         assert!(parse_choices(&["nope".into()]).is_err());
+    }
+
+    #[test]
+    fn recover_command_parses_with_and_without_confirm() {
+        let dry = Cli::try_parse_from(["pipmod", "recover"]).unwrap();
+        assert!(matches!(dry.cmd, Cmd::Recover { confirm: false, .. }));
+        let confirmed = Cli::try_parse_from(["pipmod", "recover", "--confirm"]).unwrap();
+        assert!(matches!(confirmed.cmd, Cmd::Recover { confirm: true, .. }));
     }
 }

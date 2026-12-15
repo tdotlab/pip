@@ -135,6 +135,9 @@ pub struct Status {
     method: Option<&'static str>,
     /// With a key for another provider: its host, such as "openrouter.ai".
     provider: Option<String>,
+    /// Non-secret identifier that changes when the active key, base URL path,
+    /// or ChatGPT account changes, even on the same provider host.
+    credential_id: Option<String>,
     email: Option<String>,
     name: Option<String>,
     /// The person has seen the "You're using your ChatGPT plan" notice.
@@ -144,9 +147,7 @@ pub struct Status {
     running: Option<Value>,
 }
 
-#[tauri::command]
-pub fn builder_status(state: State<'_, Builder>) -> Status {
-    let b = &state.0;
+fn status_of(b: &Inner) -> Status {
     let saved = b.store.load();
     let account = saved.active();
     let keyed = saved.api_key.is_some();
@@ -168,6 +169,7 @@ pub fn builder_status(state: State<'_, Builder>) -> Status {
             _ => None,
         },
         provider: saved.api_base.as_deref().filter(|_| keyed).map(host_of),
+        credential_id: auth::status_credential_id(&saved, &b.ep),
         email: if keyed { None } else { account.and_then(|a| a.email.clone()) },
         name: if keyed { None } else { account.and_then(|a| a.name.clone()) },
         // The plan notice has nothing to say about a key.
@@ -175,6 +177,11 @@ pub fn builder_status(state: State<'_, Builder>) -> Status {
         signing_in: b.login.lock().unwrap().is_some(),
         running: b.turn.lock().unwrap().as_ref().map(|r| json!({"threadId": r.thread, "turnId": r.turn})),
     }
+}
+
+#[tauri::command]
+pub fn builder_status(state: State<'_, Builder>) -> Status {
+    status_of(&state.0)
 }
 
 /// Start "Sign in with ChatGPT": open the browser and wait for it in the
@@ -219,6 +226,9 @@ pub async fn builder_login(app: AppHandle, state: State<'_, Builder>, fresh: Opt
             Err(e) => (false, "failed", Some(format!("{e:#}"))),
         };
         if success {
+            if let Some(r) = bg.turn.lock().unwrap().as_ref() {
+                r.cancel.store(true, Ordering::Relaxed);
+            }
             *bg.features.lock().unwrap() = Features::default();
         }
         notify(&bg_app, "account/login/completed", json!({"success": success, "outcome": outcome, "error": error}));
@@ -267,6 +277,9 @@ pub async fn builder_set_api_key(
         }
     })
     .await?;
+    if let Some(r) = b.turn.lock().unwrap().as_ref() {
+        r.cancel.store(true, Ordering::Relaxed);
+    }
     *b.features.lock().unwrap() = Features::default();
     notify(&app, "account/updated", json!({}));
     Ok(())
@@ -279,7 +292,12 @@ pub async fn builder_clear_api_key(app: AppHandle, state: State<'_, Builder>) ->
     if let Some(r) = b.turn.lock().unwrap().as_ref() {
         r.cancel.store(true, Ordering::Relaxed);
     }
-    blocking(move || auth::clear_api_key(&b.store, &b.lock)).await?;
+    blocking({
+        let b = b.clone();
+        move || auth::clear_api_key(&b.store, &b.lock)
+    })
+    .await?;
+    *b.features.lock().unwrap() = Features::default();
     notify(&app, "account/updated", json!({}));
     Ok(())
 }
@@ -299,7 +317,12 @@ pub async fn builder_logout(app: AppHandle, state: State<'_, Builder>) -> Result
     if let Some(r) = b.turn.lock().unwrap().as_ref() {
         r.cancel.store(true, Ordering::Relaxed);
     }
-    let confirmed = blocking(move || auth::sign_out(&b.ep, &b.store, &b.lock)).await?;
+    let confirmed = blocking({
+        let b = b.clone();
+        move || auth::sign_out(&b.ep, &b.store, &b.lock)
+    })
+    .await?;
+    *b.features.lock().unwrap() = Features::default();
     notify(&app, "account/updated", json!({}));
     Ok(confirmed)
 }
@@ -318,21 +341,12 @@ pub async fn builder_welcomed(state: State<'_, Builder>) -> Result<(), String> {
     .await
 }
 
-/// A token for the model route, as a `Failure` when there is none.
-fn token(b: &Inner, force: bool) -> Result<String, Failure> {
-    auth::access_token(&b.ep, &b.store, &b.lock, force).map_err(|e| match e.downcast_ref::<NotReady>() {
+/// An atomic token + route snapshot for the model call, as a `Failure` when there is none.
+fn credentials(b: &Inner, force: bool) -> Result<auth::Credentials, Failure> {
+    auth::access_credentials(&b.ep, &b.store, &b.lock, force).map_err(|e| match e.downcast_ref::<NotReady>() {
         Some(n) => Failure::SignIn(n.to_string()),
         None => Failure::Net(format!("{e:#}")),
     })
-}
-
-/// Where requests go, and whether that speaks Chat Completions (a key for a
-/// provider other than OpenAI) instead of the Responses API.
-fn route(b: &Inner) -> (String, bool) {
-    match b.store.load() {
-        s if s.api_key.is_some() && s.api_base.is_some() => (s.api_base.unwrap_or_default(), true),
-        _ => (b.ep.api.clone(), false),
-    }
 }
 
 /// A provider's address as a short name: `https://openrouter.ai/api/v1` is `openrouter.ai`.
@@ -349,10 +363,12 @@ pub async fn builder_models(state: State<'_, Builder>) -> Result<Vec<responses::
         let agent = auth::agent();
         let mut force = false;
         loop {
-            let (api, chat) = route(&b);
-            let token = token(&b, force).map_err(|f| anyhow!(f.message()))?;
-            let listed =
-                if chat { chat::models(&agent, &api, &token) } else { responses::models(&agent, &api, &token) };
+            let creds = credentials(&b, force).map_err(|f| anyhow!(f.message()))?;
+            let listed = if creds.via_chat {
+                chat::models(&agent, &creds.api, &creds.token)
+            } else {
+                responses::models(&agent, &creds.api, &creds.token)
+            };
             match listed {
                 Err(Failure::Api(e)) if e.kind() == Kind::Reauth && !force => force = true,
                 r => return r.map_err(|f| anyhow!(f.message())),
@@ -472,6 +488,7 @@ pub async fn builder_send(
         }
         *slot = Some(Running { thread: thread.id.clone(), turn: turn_id.clone(), cancel: cancel.clone() });
     }
+    let bound = credentials(&b, false).ok().map(|c| c.identity);
     let started = Started { thread_id: thread.id.clone(), turn_id: turn_id.clone() };
     let user_text = text;
     std::thread::spawn(move || {
@@ -491,6 +508,7 @@ pub async fn builder_send(
             instructions: instructions(&ws),
             tools: tools::definitions(),
             cancel: cancel.clone(),
+            bound,
         };
         let account_app = app.clone();
         let mut on_failure = |f: &Failure| {
@@ -532,6 +550,10 @@ struct Live {
     instructions: String,
     tools: Vec<Value>,
     cancel: Arc<AtomicBool>,
+    /// Credential/provider identity bound to this turn. If credentials switch
+    /// to another provider, key, or account mid-turn, subsequent calls fail
+    /// closed instead of sending existing turn context to the new provider.
+    bound: Option<auth::CredentialIdentity>,
 }
 
 enum Msg {
@@ -561,9 +583,18 @@ impl agent::Model for Live {
     fn call(&mut self, input: &[Value], on: &mut dyn FnMut(Ev) -> bool) -> Result<Vec<Value>, Failure> {
         let (mut retries, mut degraded, mut force, mut reauthed) = (0, 0, false, false);
         loop {
-            let token = token(&self.b, std::mem::take(&mut force))?;
+            let auth::Credentials { token, api, via_chat, identity } =
+                credentials(&self.b, std::mem::take(&mut force))?;
+            match &self.bound {
+                Some(expected) if *expected != identity => {
+                    return Err(Failure::SignIn(
+                        "Your AI account or provider changed during this turn. Start a new turn with the selected provider.".into(),
+                    ));
+                }
+                None => self.bound = Some(identity),
+                Some(_) => {}
+            }
             let features = self.b.features.lock().unwrap().clone();
-            let (api, via_chat) = route(&self.b);
             let request = responses::Request {
                 model: &self.model,
                 effort: self.effort.as_deref(),
@@ -656,20 +687,33 @@ fn sync_parent_dir(path: &Path) {
     let _ = path;
 }
 
-/// Write via a synced sibling temp file and rename over `path`.
+/// Write via a synced unique sibling temp file and rename over `path`.
 fn write_synced(path: &Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("pip-tmp");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    file.write_all(text.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-    file.sync_all().with_context(|| format!("syncing {}", tmp.display()))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let stem = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "recipe".into());
+    let mut n = 0u64;
+    let (tmp, mut file) = loop {
+        let candidate = parent.join(format!(".{stem}.{}-{n}.pip-tmp", auth::random_id("tmp")));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", candidate.display())),
+        }
+    };
+    let res = file
+        .write_all(text.as_bytes())
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| file.sync_all().with_context(|| format!("syncing {}", tmp.display())));
     drop(file);
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display())) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     sync_parent_dir(path);
     Ok(())
 }
@@ -795,6 +839,8 @@ pub struct Proposal {
     pack_changes: Vec<String>,
     adds: Vec<Added>,
     removes: Vec<String>,
+    /// Pre-removal metadata so the Mods table can still render removed rows after reload.
+    removed_mods: Vec<Added>,
     changes: Vec<Changed>,
     can_accept: bool,
     corrupt: bool,
@@ -811,10 +857,35 @@ fn error_proposal(id: String, revision: String, thread_id: String, corrupt: bool
         pack_changes: vec![],
         adds: vec![],
         removes: vec![],
+        removed_mods: vec![],
         changes: vec![],
         can_accept: false,
         corrupt,
         error: Some(message),
+    }
+}
+
+fn removed_mod_view(m: &recipe::ModEntry) -> ModView {
+    ModView {
+        name: m.name.clone(),
+        category: m.category.clone(),
+        target: m.target,
+        enabled: m.enabled,
+        why: m.why.clone(),
+        steps: m.steps.clone(),
+        nexus: m.nexus,
+        url: m.url.clone(),
+        archive: m.archive.clone(),
+        subdir: m.subdir.clone(),
+        fomod: m.fomod.clone(),
+        nexus_name: None,
+        author: None,
+        version: None,
+        files: vec![],
+        plugins: vec![],
+        status: if m.enabled { pip_core::view::Status::Installed } else { pip_core::view::Status::Disabled },
+        changed: false,
+        warnings: vec![],
     }
 }
 
@@ -923,6 +994,15 @@ fn check_proposal(b: &Inner, view: impl FnOnce(&Path) -> anyhow::Result<PackView
             })
             .collect()
     };
+    let removed_mods: Vec<Added> = d
+        .removes
+        .iter()
+        .filter_map(|name| {
+            let idx = old.mods.iter().position(|m| m.name == *name)?;
+            let after = idx.checked_sub(1).map(|i| old.mods[i].name.clone());
+            Some(Added { after, mod_: removed_mod_view(&old.mods[idx]) })
+        })
+        .collect();
     Ok(Some(Proposal {
         id: snap.id,
         revision,
@@ -930,6 +1010,7 @@ fn check_proposal(b: &Inner, view: impl FnOnce(&Path) -> anyhow::Result<PackView
         pack_changes,
         adds,
         removes: d.removes,
+        removed_mods,
         changes: d.changes.into_iter().map(|(name, what)| Changed { name, what }).collect(),
         can_accept: true,
         corrupt: false,
@@ -1349,5 +1430,179 @@ mod tests {
         assert!(text.contains("[[mod]]"));
         assert!(text.contains("`mine.toml`"));
         assert!(text.contains("No Mod Organizer 2 instance"));
+    }
+
+    #[test]
+    fn write_synced_does_not_clobber_sibling_pip_tmp_file() {
+        let t = tempfile::tempdir().unwrap();
+        let recipe = t.path().join("recipe.toml");
+        let existing_tmp = t.path().join("recipe.pip-tmp");
+        std::fs::write(&recipe, "old").unwrap();
+        std::fs::write(&existing_tmp, "keep-me").unwrap();
+        write_synced(&recipe, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&recipe).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&existing_tmp).unwrap(), "keep-me");
+    }
+
+    #[test]
+    fn check_proposal_includes_removed_mod_details_for_reload_recovery() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(
+            &path,
+            "[pack]\nname = 'P'\n\
+             [[mod]]\nname = 'Keep'\nnexus = 1\ncategory = 'Core'\n\
+             [[mod]]\nname = 'DropMe'\nnexus = 2\ncategory = 'Fixes'\nwhy = 'old fix'\n",
+        )
+        .unwrap();
+        let b = test_builder(t.path());
+        begin_proposal(&b, &path, "thread").unwrap();
+        std::fs::write(&path, "[pack]\nname = 'P'\n[[mod]]\nname = 'Keep'\nnexus = 1\ncategory = 'Core'\n").unwrap();
+        let p = check_proposal(&b, |_| anyhow::bail!("no adds")).unwrap().unwrap();
+        assert_eq!(p.removes, vec!["DropMe"]);
+        assert_eq!(p.removed_mods.len(), 1);
+        assert_eq!(p.removed_mods[0].after.as_deref(), Some("Keep"));
+        assert_eq!(p.removed_mods[0].mod_.name, "DropMe");
+        assert_eq!(p.removed_mods[0].mod_.category.as_deref(), Some("Fixes"));
+    }
+
+    #[test]
+    fn check_proposal_preserves_order_of_adjacent_removed_mods() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("recipe.toml");
+        std::fs::write(
+            &path,
+            "[pack]\nname = 'P'\n\
+             [[mod]]\nname = 'Keep'\nnexus = 1\n\
+             [[mod]]\nname = 'Drop1'\nnexus = 2\n\
+             [[mod]]\nname = 'Drop2'\nnexus = 3\n",
+        )
+        .unwrap();
+        let b = test_builder(t.path());
+        begin_proposal(&b, &path, "thread").unwrap();
+        std::fs::write(&path, "[pack]\nname = 'P'\n[[mod]]\nname = 'Keep'\nnexus = 1\n").unwrap();
+        let p = check_proposal(&b, |_| anyhow::bail!("no adds")).unwrap().unwrap();
+        assert_eq!(p.removes, vec!["Drop1", "Drop2"]);
+        assert_eq!(p.removed_mods[0].after.as_deref(), Some("Keep"));
+        assert_eq!(p.removed_mods[1].after.as_deref(), Some("Drop1"));
+
+        // Also when adjacent mods are removed at the very top of the list.
+        let t2 = tempfile::tempdir().unwrap();
+        let path2 = t2.path().join("recipe.toml");
+        std::fs::write(
+            &path2,
+            "[pack]\nname = 'P'\n\
+             [[mod]]\nname = 'Top1'\nnexus = 1\n\
+             [[mod]]\nname = 'Top2'\nnexus = 2\n\
+             [[mod]]\nname = 'Keep'\nnexus = 3\n",
+        )
+        .unwrap();
+        let b2 = test_builder(t2.path());
+        begin_proposal(&b2, &path2, "thread").unwrap();
+        std::fs::write(&path2, "[pack]\nname = 'P'\n[[mod]]\nname = 'Keep'\nnexus = 3\n").unwrap();
+        let p2 = check_proposal(&b2, |_| anyhow::bail!("no adds")).unwrap().unwrap();
+        assert_eq!(p2.removes, vec!["Top1", "Top2"]);
+        assert_eq!(p2.removed_mods[0].after, None);
+        assert_eq!(p2.removed_mods[1].after.as_deref(), Some("Top1"));
+    }
+
+    #[test]
+    fn live_turn_fails_closed_without_leaking_context_if_provider_switches_mid_turn() {
+        use agent::Model;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        fn spawn_chat_stub() -> (String, Arc<AtomicUsize>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = hits.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let mut r = BufReader::new(&stream);
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut req_body = vec![0u8; content_len];
+                    let _ = r.read_exact(&mut req_body);
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let _ = write!(
+                        &stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            (format!("http://127.0.0.1:{port}/v1"), hits)
+        }
+
+        let (base_a, hits_a) = spawn_chat_stub();
+        let (base_b, hits_b) = spawn_chat_stub();
+        let t = tempfile::tempdir().unwrap();
+        let b = Arc::new(test_builder(t.path()));
+        auth::set_api_key(&b.store, &b.lock, "key-provider-a-123456", Some(&base_a)).unwrap();
+
+        let mut live = Live {
+            b: b.clone(),
+            model: "model-a".into(),
+            effort: None,
+            instructions: "inst".into(),
+            tools: vec![],
+            cancel: Arc::new(AtomicBool::new(false)),
+            bound: None,
+        };
+
+        // Call 1 in the turn goes to Provider A.
+        let r1 = live.call(&[json!({"role":"user","content":"secret context"})], &mut |_| true);
+        assert!(r1.is_ok(), "{r1:?}");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+        // User switches credentials to Provider B while this turn is still active.
+        auth::set_api_key(&b.store, &b.lock, "key-provider-b-987654", Some(&base_b)).unwrap();
+
+        // Call 2 in the SAME turn must fail closed and NEVER send context to Provider B.
+        let r2 = live.call(&[json!({"role":"user","content":"secret context"})], &mut |_| true);
+        assert!(matches!(r2, Err(Failure::SignIn(_))), "expected fail-closed SignIn error, got {r2:?}");
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0, "turn context leaked to newly selected provider B!");
+    }
+
+    #[test]
+    fn status_credential_id_changes_on_new_key_or_changed_base_path_same_host() {
+        let t = tempfile::tempdir().unwrap();
+        let b = test_builder(t.path());
+
+        let key1 = "proxy-secret-key-one-123456";
+        let key2 = "proxy-secret-key-two-654321";
+
+        auth::set_api_key(&b.store, &b.lock, key1, Some("https://proxy.example.com/v1")).unwrap();
+        let s1 = status_of(&b);
+        assert_eq!(s1.provider.as_deref(), Some("proxy.example.com"));
+        let id1 = s1.credential_id.clone().expect("credential_id should be present");
+        assert!(!id1.contains(key1), "credential_id must not expose the raw API key");
+
+        // Changing API base path on the SAME host must produce a different credential_id.
+        auth::set_api_key(&b.store, &b.lock, key1, Some("https://proxy.example.com/team-b/v1")).unwrap();
+        let s2 = status_of(&b);
+        assert_eq!(s2.provider.as_deref(), Some("proxy.example.com"));
+        let id2 = s2.credential_id.clone().unwrap();
+        assert_ne!(id1, id2, "changed base path on same host must invalidate cached models");
+
+        // Replacing the API key on the SAME host and path must also change credential_id.
+        auth::set_api_key(&b.store, &b.lock, key2, Some("https://proxy.example.com/team-b/v1")).unwrap();
+        let s3 = status_of(&b);
+        let id3 = s3.credential_id.clone().unwrap();
+        assert_ne!(id2, id3, "new key on same provider must invalidate cached models");
+        assert!(!id3.contains(key2));
     }
 }

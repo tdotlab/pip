@@ -134,18 +134,52 @@ pub fn normalize_base(url: &str) -> Result<Option<String>> {
     if url.is_empty() || url.eq_ignore_ascii_case("https://api.openai.com/v1") {
         return Ok(None);
     }
-    let rest = url.strip_prefix("https://").or_else(|| {
-        let r = url.strip_prefix("http://")?;
-        let host = r.split(['/', ':']).next().unwrap_or("");
-        matches!(host, "localhost" | "127.0.0.1" | "[::1]").then_some(r)
-    });
-    let Some(rest) = rest else {
-        bail!("The provider address must start with https:// (http:// works for this computer only).");
-    };
-    if rest.is_empty() || url.bytes().any(|b| b.is_ascii_whitespace() || b == b'?' || b == b'#') {
+    if url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'?' | b'#' | b'\\')) {
         bail!("That provider address doesn't look right. Example: https://openrouter.ai/api/v1");
     }
-    Ok(Some(url.to_string()))
+    let (scheme, rest) = if url.as_bytes().get(..8).is_some_and(|b| b.eq_ignore_ascii_case(b"https://")) {
+        ("https", &url[8..])
+    } else if url.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"http://")) {
+        ("http", &url[7..])
+    } else {
+        bail!("The provider address must start with https:// (http:// works for this computer only).");
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        bail!("That provider address doesn't look right. Example: https://openrouter.ai/api/v1");
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((h, after)) = inner.split_once(']') else {
+            bail!("That provider address doesn't look right. Example: https://openrouter.ai/api/v1");
+        };
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            bail!("That provider address doesn't look right. Example: https://openrouter.ai/api/v1");
+        };
+        (format!("[{h}]"), port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if p.contains(':') {
+            bail!("That provider address doesn't look right. Example: https://openrouter.ai/api/v1");
+        }
+        (h.to_string(), Some(p))
+    } else {
+        (authority.to_string(), None)
+    };
+    if host.is_empty() || host == "[]" {
+        bail!("That provider address doesn't look right. Example: https://openrouter.ai/api/v1");
+    }
+    if let Some(p) = port
+        && p.parse::<u16>().is_err()
+    {
+        bail!("That provider address doesn't look right. Example: https://openrouter.ai/api/v1");
+    }
+    if scheme == "http" && !matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        bail!("The provider address must start with https:// (http:// works for this computer only).");
+    }
+    Ok(Some(format!("{scheme}://{rest}")))
 }
 
 /// Keep an API key (already checked with its provider; `base` is the
@@ -882,24 +916,74 @@ impl std::fmt::Display for NotReady {
 }
 impl std::error::Error for NotReady {}
 
-/// A valid access token for the active account, refreshed first when it is
-/// about to run out (or always, with `force`, after the API turned the
-/// token down). Refreshes are serialized by `lock`, and the rotated
-/// refresh token is saved every time.
-pub fn access_token(ep: &Endpoints, store: &Store, lock: &Mutex<()>, force: bool) -> Result<String> {
+/// Non-secret identity of the credential + endpoint pair active for a turn or UI status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialIdentity {
+    ApiKey { api: String, key_hash: String },
+    ChatGpt { client_id: String, subject: String },
+}
+
+/// Non-secret SHA-256 fingerprint of `(api_base, key)` used to detect key or
+/// base-path changes without ever exposing the secret key.
+pub fn credential_fingerprint(api: &str, key: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(api.as_bytes());
+    h.update([0]);
+    h.update(key.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Non-secret identifier for the currently active credential in `Saved`, so
+/// frontends invalidate cached models when a key or API base path changes on
+/// the same provider host.
+pub fn status_credential_id(saved: &Saved, ep: &Endpoints) -> Option<String> {
+    if let Some(key) = &saved.api_key {
+        let api = saved.api_base.as_deref().unwrap_or(&ep.api);
+        return Some(format!("key:{}", credential_fingerprint(api, &key.0)));
+    }
+    let account = saved.active()?;
+    let tokens = account.tokens.as_ref()?;
+    if !tokens.plan_enabled() {
+        return None;
+    }
+    Some(format!("chatgpt:{}:{}", account.client_id, account.subject))
+}
+
+/// Atomic credential + endpoint snapshot read under the store locks so a
+/// concurrent account or provider switch cannot pair a token with a stale URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub token: String,
+    pub api: String,
+    pub via_chat: bool,
+    pub identity: CredentialIdentity,
+}
+
+/// A valid access token and matching API route for the active account or API key,
+/// refreshed first when it is about to run out (or always, with `force`, after
+/// the API turned the token down). Refreshes and reads are serialized by `lock`
+/// and the store file lock, and rotated refresh tokens are saved every time.
+pub fn access_credentials(ep: &Endpoints, store: &Store, lock: &Mutex<()>, force: bool) -> Result<Credentials> {
     let _guard = lock.lock().unwrap();
     let _file_lock = store.lock_file()?;
     let mut saved = store.load_strict()?;
     if let Some(key) = &saved.api_key {
-        return Ok(key.0.clone());
+        let (api, via_chat) = match &saved.api_base {
+            Some(base) => (base.clone(), true),
+            None => (ep.api.clone(), false),
+        };
+        let identity = CredentialIdentity::ApiKey { api: api.clone(), key_hash: credential_fingerprint(&api, &key.0) };
+        return Ok(Credentials { token: key.0.clone(), api, via_chat, identity });
     }
     let account = saved.active_mut().ok_or(NotReady::SignedOut)?;
     let tokens = account.tokens.as_ref().ok_or(NotReady::Expired)?;
     if !tokens.plan_enabled() {
         return Err(NotReady::NoPlan.into());
     }
+    let identity =
+        CredentialIdentity::ChatGpt { client_id: account.client_id.clone(), subject: account.subject.clone() };
     if !force && tokens.expires_at > now() + REFRESH_MARGIN {
-        return Ok(tokens.access_token.clone());
+        return Ok(Credentials { token: tokens.access_token.clone(), api: ep.api.clone(), via_chat: false, identity });
     }
     let client_id = account.client_id.clone();
     let expected_subject = account.subject.clone();
@@ -934,7 +1018,7 @@ pub fn access_token(ep: &Endpoints, store: &Store, lock: &Mutex<()>, force: bool
             if !plan_ok {
                 return Err(NotReady::NoPlan.into());
             }
-            Ok(t.access_token)
+            Ok(Credentials { token: t.access_token, api: ep.api.clone(), via_chat: false, identity })
         }
         Err(e) if terminal_refresh_error(&e.code) => {
             // The hint stays, so signing in again goes straight to this account.
@@ -944,6 +1028,12 @@ pub fn access_token(ep: &Endpoints, store: &Store, lock: &Mutex<()>, force: bool
         }
         Err(e) => Err(anyhow!("refreshing the ChatGPT sign-in: {e}")),
     }
+}
+
+/// A valid access token for the active account.
+#[cfg(test)]
+pub fn access_token(ep: &Endpoints, store: &Store, lock: &Mutex<()>, force: bool) -> Result<String> {
+    access_credentials(ep, store, lock, force).map(|c| c.token)
 }
 
 /// Sign the active account out: revoke its refresh token, then forget the
@@ -1109,6 +1199,24 @@ mod tests {
         set_api_key(&store, &lock, "sk-or-v1-0123456789abcdef", Some("https://openrouter.ai/api/v1")).unwrap();
         clear_api_key(&store, &lock).unwrap();
         assert_eq!(store.load().api_base, None);
+    }
+
+    #[test]
+    fn normalize_base_blocks_userinfo_http_bypass_and_allows_ipv6_loopback() {
+        assert_eq!(normalize_base("http://[::1]:11434/v1").unwrap().as_deref(), Some("http://[::1]:11434/v1"));
+        assert_eq!(normalize_base("http://[::1]/v1").unwrap().as_deref(), Some("http://[::1]/v1"));
+        assert_eq!(normalize_base("http://LOCALHOST:11434/v1").unwrap().as_deref(), Some("http://LOCALHOST:11434/v1"));
+        for bad in [
+            "http://localhost:80@attacker.example/v1",
+            "http://127.0.0.1:1@attacker.example/v1",
+            "http://localhost@attacker.example/v1",
+            "https://user:pass@openrouter.ai/api/v1",
+            "http://localhost:notaport/v1",
+            "http://[::1]:bad/v1",
+            "https://openrouter.ai\0/v1",
+        ] {
+            assert!(normalize_base(bad).is_err(), "accepted unsafe provider base: {bad}");
+        }
     }
 
     #[test]
@@ -1316,5 +1424,55 @@ mod tests {
         std::fs::write(dir.path().join("chatgpt.bin"), b"corrupt-bytes").unwrap();
         assert!(store.load_strict().is_err());
         assert_eq!(html_escape("<script>'\"&"), "&lt;script&gt;&#39;&quot;&amp;");
+    }
+
+    #[test]
+    fn normalize_base_handles_multibyte_utf8_without_panicking() {
+        for bad in ["ééééé", "🔥🔥🔥", "éééé", "日本語テスト"] {
+            assert!(normalize_base(bad).is_err(), "expected Err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn access_credentials_never_pairs_token_with_mismatched_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let lock = Mutex::new(());
+        let ep = Endpoints::openai();
+        let or_key = "or-test-key-1234567890123456";
+        let oai_key = "sk-test-openai-key-1234567890123456";
+        let or_base = "https://openrouter.ai/api/v1";
+
+        set_api_key(&store, &lock, or_key, Some(or_base)).unwrap();
+        let c = access_credentials(&ep, &store, &lock, false).unwrap();
+        assert_eq!((c.token.as_str(), c.api.as_str(), c.via_chat), (or_key, or_base, true));
+
+        set_api_key(&store, &lock, oai_key, None).unwrap();
+        let c = access_credentials(&ep, &store, &lock, false).unwrap();
+        assert_eq!((c.token.as_str(), c.api.as_str(), c.via_chat), (oai_key, ep.api.as_str(), false));
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..40 {
+                    if i % 2 == 0 {
+                        set_api_key(&store, &lock, or_key, Some(or_base)).unwrap();
+                    } else {
+                        set_api_key(&store, &lock, oai_key, None).unwrap();
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+            while !done.load(Ordering::Acquire) {
+                let c = access_credentials(&ep, &store, &lock, false).unwrap();
+                if c.via_chat {
+                    assert_eq!(c.api, or_base);
+                    assert_eq!(c.token, or_key, "OpenAI key leaked to third-party provider route");
+                } else {
+                    assert_eq!(c.api, ep.api);
+                    assert_eq!(c.token, oai_key, "third-party key leaked to OpenAI route");
+                }
+            }
+        });
     }
 }

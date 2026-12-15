@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use roxmltree::{Document, Node, ParsingOptions};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -68,7 +68,7 @@ impl GroupType {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum FileState {
     Missing,
     Inactive,
@@ -130,6 +130,40 @@ pub struct Module {
     pub required: Vec<FileItem>,
     pub steps: Vec<Step>,
     pub conditional: Vec<(Dep, Vec<FileItem>)>,
+}
+
+impl Dep {
+    pub fn has_file_dep(&self) -> bool {
+        match self {
+            Dep::File { .. } => true,
+            Dep::All(ds) | Dep::Any(ds) => ds.iter().any(Dep::has_file_dep),
+            Dep::Flag { .. } | Dep::Version { .. } => false,
+        }
+    }
+}
+
+impl Module {
+    /// True if any visibility, plugin-type, module-level, or conditional rule checks a file state.
+    pub fn has_file_deps(&self) -> bool {
+        if self.dependencies.as_ref().is_some_and(Dep::has_file_dep) {
+            return true;
+        }
+        for step in &self.steps {
+            if step.visible.as_ref().is_some_and(Dep::has_file_dep) {
+                return true;
+            }
+            for g in &step.groups {
+                for p in &g.plugins {
+                    if let TypeDesc::Dependent { patterns, .. } = &p.type_desc
+                        && patterns.iter().any(|(d, _)| d.has_file_dep())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        self.conditional.iter().any(|(d, _)| d.has_file_dep())
+    }
 }
 
 // ---------- parsing ----------
@@ -382,6 +416,8 @@ pub struct Resolution {
     pub files: Vec<FileItem>,
     pub choices: Vec<Choice>,
     pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_deps: BTreeMap<String, FileState>,
 }
 
 fn find_choice<'c>(
@@ -414,7 +450,13 @@ pub fn resolve(
     choices: &BTreeMap<String, Vec<String>>,
     file_state: &dyn Fn(&str) -> FileState,
 ) -> Result<Resolution> {
-    let mut env = Env { flags: HashMap::new(), file_state };
+    let seen_deps = std::cell::RefCell::new(BTreeMap::new());
+    let tracked = |file: &str| {
+        let s = file_state(file);
+        seen_deps.borrow_mut().insert(file.to_ascii_lowercase(), s);
+        s
+    };
+    let mut env = Env { flags: HashMap::new(), file_state: &tracked };
     let mut files = m.required.clone();
     let mut out_choices = Vec::new();
     let mut notes = Vec::new();
@@ -577,7 +619,8 @@ pub fn resolve(
             files.extend(fs.iter().cloned());
         }
     }
-    Ok(Resolution { files, choices: out_choices, notes })
+    drop(env);
+    Ok(Resolution { files, choices: out_choices, notes, file_deps: seen_deps.into_inner() })
 }
 
 /// Copy resolved files from the extracted archive into `dest` (the MO2 mod

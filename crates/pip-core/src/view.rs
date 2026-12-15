@@ -102,6 +102,11 @@ pub fn pack(recipe_path: &Path, inst: Option<&Instance>, profile: Option<&str>) 
         _ => HashMap::new(),
     };
 
+    let fomod_stale = match (&lock, inst) {
+        (Some(l), Some(i)) => apply::stale_fomod_mods(l, &state, i, profile, false),
+        _ => HashSet::new(),
+    };
+
     let mods = recipe
         .mods
         .iter()
@@ -110,7 +115,8 @@ pub fn pack(recipe_path: &Path, inst: Option<&Instance>, profile: Option<&str>) 
             let locked = by_name.get(&key).copied();
             let safe_name = crate::paths::check_single_name(&m.name, "mod folder name").is_ok();
             let mod_dir = inst.filter(|_| safe_name).map(|i| i.mods_dir.join(&m.name));
-            let status = status(m, locked, &state, mod_dir.as_deref(), planned);
+            let game_dir = inst.and_then(|i| i.game_path.as_deref());
+            let status = status(m, locked, &state, mod_dir.as_deref(), game_dir, planned, fomod_stale.contains(&key));
             let ticked = modlist.get(&key).copied();
             let changed = m.target == Target::Data
                 && match (m.enabled, ticked) {
@@ -183,7 +189,15 @@ fn entry_matches_lock(m: &ModEntry, l: &LockedMod) -> bool {
     })
 }
 
-fn status(m: &ModEntry, locked: Option<&LockedMod>, state: &State, mod_dir: Option<&Path>, planned: bool) -> Status {
+fn status(
+    m: &ModEntry,
+    locked: Option<&LockedMod>,
+    state: &State,
+    mod_dir: Option<&Path>,
+    game_dir: Option<&Path>,
+    planned: bool,
+    fomod_stale: bool,
+) -> Status {
     let key = m.name.to_lowercase();
     if m.target == Target::Manual {
         return if !m.enabled {
@@ -199,6 +213,11 @@ fn status(m: &ModEntry, locked: Option<&LockedMod>, state: &State, mod_dir: Opti
     }
     let Some(rec) = state.mods.get(&key) else { return Status::New };
     if m.target == Target::Data && !mod_dir.is_some_and(Path::is_dir) {
+        return Status::New;
+    }
+    if m.target == Target::GameRoot
+        && !game_dir.is_some_and(|g| rec.root_files.iter().all(|rel| crate::paths::find_ci(g, rel).is_some()))
+    {
         return Status::New;
     }
     let Some(l) = locked else {
@@ -221,7 +240,7 @@ fn status(m: &ModEntry, locked: Option<&LockedMod>, state: &State, mod_dir: Opti
             Ok(_) => crate::lock::archive_sha256(path).ok().as_ref() != f.sha256.as_ref(),
         }
     });
-    if stale_local { Status::Update } else { Status::Installed }
+    if stale_local || fomod_stale { Status::Update } else { Status::Installed }
 }
 
 fn files(m: &ModEntry, locked: Option<&LockedMod>, inst: Option<&Instance>) -> Vec<FileView> {

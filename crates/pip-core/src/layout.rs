@@ -8,8 +8,8 @@ use anyhow::{Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DATA_EXTS: &[&str] = &["esm", "esp", "esl", "bsa"];
-const DATA_DIRS: &[&str] = &[
+pub(crate) const DATA_EXTS: &[&str] = &["esm", "esp", "esl", "bsa"];
+pub(crate) const DATA_DIRS: &[&str] = &[
     "meshes",
     "textures",
     "sound",
@@ -30,7 +30,7 @@ const DATA_DIRS: &[&str] = &[
     "lsdata",
 ];
 /// Files that never decide anything: readmes, images, licenses.
-const NOISE_EXTS: &[&str] =
+pub(crate) const NOISE_EXTS: &[&str] =
     &["txt", "md", "pdf", "jpg", "jpeg", "png", "gif", "url", "html", "htm", "rtf", "doc", "docx"];
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]

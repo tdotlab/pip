@@ -360,13 +360,13 @@ fn allowed(url: &str) -> Result<()> {
 
 fn fetch_page(url: &str) -> Result<String> {
     allowed(url)?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
         .max_redirects(0)
         .user_agent(format!("{}/{}", pip_core::APP_NAME, pip_core::APP_VERSION))
-        .build()
-        .into();
+        .build();
+    let agent = pip_core::nexus::public_only_agent(config);
     let mut resp = agent.get(url).call()?;
     let status = resp.status().as_u16();
     if (300..400).contains(&status) {

@@ -1,6 +1,6 @@
 <script>
   import { onMount } from "svelte";
-  import { app, pack, loadAll, initBuilder, openThread, builder, openRecipe, newPack, refreshSetup, refreshPlugins, openExternalUrl } from "./lib/state.svelte.js";
+  import { app, pack, loadAll, initBuilder, openThread, builder, openRecipe, newPack, refreshSetup, refreshPlugins, openExternalUrl, refreshPendingRecovery, reviewPendingRecovery, cancelPendingRecovery, confirmPendingRecovery, confirmReplaceFolders, cancelReplaceFolders } from "./lib/state.svelte.js";
   import { inApp } from "./lib/backend.js";
   import { cancelRecording } from "./lib/speech.svelte.js";
   import TopBar from "./lib/TopBar.svelte";
@@ -119,6 +119,70 @@
         </button>
       {/each}
     </div>
+    {#if app.recoveryError}
+      <div class="recovery" role="alert">
+        <strong>Could not inspect interrupted installation recovery</strong>
+        <p>{app.recoveryError}</p>
+        <p>Recovery is unavailable until the journal can be inspected.</p>
+        <button class="btn small" onclick={reviewPendingRecovery}>Retry inspection</button>
+      </div>
+    {/if}
+    {#if app.pendingRecovery}
+      {@const rec = app.pendingRecovery}
+      <div class="recovery" role="alert">
+        <div class="rec-head">
+          <strong>Interrupted installation needs recovery{rec.modName ? `: ${rec.modName}` : ""}</strong>
+          <p>{rec.message}</p>
+          <p class="mono">Journal: {rec.journalPath}</p>
+        </div>
+        {#if rec.conflicts?.length}
+          <ul class="rec-list rec-conflicts">
+            {#each rec.conflicts as c}
+              <li>{c}</li>
+            {/each}
+          </ul>
+          <button class="btn small" disabled={app.recovering} onclick={refreshPendingRecovery}>Recheck recovery</button>
+        {/if}
+        {#if app.confirmingRecovery && rec.recoverable}
+          <div class="rec-confirm">
+            <p class="weak">Review what recovery will change before confirming:</p>
+            {#if rec.overwritten?.length || rec.removed?.length}
+              <p class="mono">Restore: {[...(rec.overwritten ?? []), ...(rec.removed ?? [])].join(", ")}</p>
+            {/if}
+            {#if rec.created?.length}
+              <p class="mono">Remove newly created: {rec.created.join(", ")}</p>
+            {/if}
+            <div class="row">
+              <button class="btn primary small" disabled={app.recovering} onclick={confirmPendingRecovery}>
+                {app.recovering ? "Recovering…" : "Confirm recovery"}
+              </button>
+              <button class="btn small quiet" disabled={app.recovering} onclick={cancelPendingRecovery}>Cancel</button>
+            </div>
+          </div>
+        {:else if rec.recoverable}
+          <div class="row">
+            <button class="btn small" onclick={reviewPendingRecovery}>Review &amp; recover…</button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+    {#if app.recoveryNotice}
+      <div class="notice" role="status">
+        <span>{app.recoveryNotice}</span>
+        <button class="btn small quiet" onclick={() => (app.recoveryNotice = null)}>Dismiss</button>
+      </div>
+    {/if}
+    {#if app.confirmingReplacement}
+      <div class="recovery" role="alert">
+        <strong>Replace existing mod folders?</strong>
+        <p>This retry may replace any modified, unverified, or non-Pip mod folder needed by this pack, including folders changed after this warning. Their existing contents will be moved to .pip-mod-backups beside the physical mods directory.</p>
+        <p class="mono">Pack: {app.replacementContext.recipePath}<br />Instance: {app.replacementContext.instancePath}</p>
+        <div class="row">
+          <button class="btn primary small" onclick={confirmReplaceFolders}>Replace folders and retry</button>
+          <button class="btn small" onclick={cancelReplaceFolders}>Cancel</button>
+        </div>
+      </div>
+    {/if}
     {#if app.error}
       <div class="error" role="alert">
         <svg class="erricon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -219,6 +283,25 @@
   }
   .erricon { color: var(--error); flex: none; }
   .error span { flex: 1; font-size: 13.5px; }
+  .recovery {
+    display: flex; flex-direction: column; gap: 8px;
+    margin: 10px 12px 0; padding: 10px 12px;
+    border: 1px solid var(--error-border); border-left: 3px solid var(--accent);
+    border-radius: 6px; background: var(--error-soft); color: var(--strong); font-size: 13.5px;
+  }
+  .rec-head p { margin: 4px 0 0; }
+  .rec-list { margin: 0; padding-left: 18px; }
+  .rec-conflicts { color: var(--error); }
+  .rec-confirm { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+  .rec-confirm p { margin: 0; font-size: 12.5px; }
+  .recovery .row { display: flex; gap: 8px; align-items: center; }
+  .notice {
+    display: flex; align-items: center; gap: 10px;
+    margin: 10px 12px 0; padding: 8px 10px 8px 12px;
+    border: 1px solid var(--line-hi); border-left: 3px solid var(--ok, #16a34a);
+    border-radius: 6px; background: var(--side); color: var(--strong); font-size: 13.5px;
+  }
+  .notice span { flex: 1; }
   .empty { margin: 12vh auto 0; max-width: 46ch; text-align: center; }
   .empty h2 { margin: 0 0 6px; font: 600 22px var(--cond); color: var(--strong); }
   .empty .row { display: flex; gap: 8px; justify-content: center; margin-top: 16px; }

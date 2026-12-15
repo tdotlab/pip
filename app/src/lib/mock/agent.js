@@ -5,7 +5,7 @@
 
 const listeners = new Set();
 // The preview starts signed in; App.svelte's #signed-out and #welcome show the other states.
-let account = { state: "signedIn", email: "you@example.com", name: "You", welcomed: true };
+let account = { state: "signedIn", method: "chatgpt", credentialId: "mock:chatgpt", email: "you@example.com", name: "You", welcomed: true };
 let seq = 0;
 let running = null; // { threadId, turnId, timers, cancelled }
 
@@ -33,7 +33,7 @@ export async function login() {
   if (loginTimer) clearTimeout(loginTimer);
   loginTimer = setTimeout(() => {
     loginTimer = null;
-    account = { state: "signedIn", method: "chatgpt", email: "you@example.com", name: "You", welcomed: false };
+    account = { state: "signedIn", method: "chatgpt", credentialId: id("cred"), email: "you@example.com", name: "You", welcomed: false };
     emit("account/login/completed", { success: true, outcome: "signedIn", error: null });
     emit("account/updated", {});
   }, 1600);
@@ -50,7 +50,7 @@ export async function cancelLogin() {
 }
 
 export async function logout() {
-  account = { state: "signedOut", email: null, name: null, welcomed: account.welcomed };
+  account = { state: "signedOut", credentialId: null, email: null, name: null, welcomed: account.welcomed };
   emit("account/updated", {});
   return true;
 }
@@ -58,12 +58,12 @@ export async function logout() {
 export async function setApiKey(key, baseUrl = "") {
   if (baseUrl ? key.length < 8 : !/^sk-[A-Za-z0-9_-]{16,}$/.test(key)) throw new Error("That doesn't look like an API key.");
   const provider = baseUrl ? new URL(baseUrl).host : null;
-  account = { state: "signedIn", method: "apiKey", provider, email: null, name: null, welcomed: true };
+  account = { state: "signedIn", method: "apiKey", provider, credentialId: id("cred"), email: null, name: null, welcomed: true };
   emit("account/updated", {});
 }
 
 export async function clearApiKey() {
-  account = { state: "signedOut", method: null, email: null, name: null, welcomed: account.welcomed };
+  account = { state: "signedOut", method: null, credentialId: null, email: null, name: null, welcomed: account.welcomed };
   emit("account/updated", {});
 }
 
