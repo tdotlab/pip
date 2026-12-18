@@ -110,7 +110,7 @@ npx tauri build --no-bundle   # app/src-tauri/target/release/pip-desktop.exe
 ```
 
 The release installer bundles 7-Zip from `app/src-tauri/vendor/7zip/`
-(`7z.exe`, `7z.dll`, `7-Zip-License.txt`; not committed): `npx tauri
+(`7z.exe`, `7z.dll`, `License.txt`, shipped as `7-Zip-License.txt`; not committed): `npx tauri
 build --config src-tauri/tauri.release.conf.json`.
 
 `#signed-out`, `#welcome` and `#new` on the dev URL show Builder's first-run
