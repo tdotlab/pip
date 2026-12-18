@@ -286,13 +286,39 @@ const MAX_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Nexus puts the file name into download links as it is, spaces, `#`, `%`, etc.,
 /// which `ureq` rejects or misparses as fragments/escapes. Encode unsafe bytes in
-/// the path while keeping `?query` escapes intact.
+/// the path and query while leaving the scheme and authority untouched so host
+/// validation still sees raw authority characters.
 fn encode_url(url: &str) -> String {
-    let (head, query) = match url.split_once('?') {
-        Some((h, q)) => (h, Some(q)),
-        None => (url, None),
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
     };
+    let after_scheme = scheme_end + 3;
+    let Some(rel_delim) = url[after_scheme..].find(['/', '?', '#']) else {
+        return url.to_string();
+    };
+    let delim_pos = after_scheme + rel_delim;
+    let origin = &url[..delim_pos];
+    let suffix = &url[delim_pos..];
+
     let mut out = String::with_capacity(url.len() + 16);
+    out.push_str(origin);
+    if let Some(frag) = suffix.strip_prefix('#') {
+        out.push('#');
+        for b in frag.bytes() {
+            match b {
+                0..=0x20 | b'"' | b'#' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | 0x7f.. => {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+                _ => out.push(b as char),
+            }
+        }
+        return out;
+    }
+
+    let (head, query) = match suffix.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (suffix, None),
+    };
     let hb = head.as_bytes();
     let mut i = 0;
     while i < hb.len() {
@@ -325,6 +351,15 @@ fn encode_url(url: &str) -> String {
         }
     }
     out
+}
+
+fn prepare_download_url(url: &str) -> Result<String> {
+    if url.chars().any(|c| c.is_control()) {
+        bail!("URL contains control characters: {url}");
+    }
+    let encoded = encode_url(url);
+    crate::recipe::validate_url(&encoded)?;
+    Ok(encoded)
 }
 
 fn resolve_redirect(base: &str, location: &str) -> Result<String> {
@@ -371,8 +406,7 @@ pub fn download(
     let resp = {
         let mut hops = 0usize;
         loop {
-            crate::recipe::validate_url(&cur)?;
-            let encoded = encode_url(&cur);
+            let encoded = prepare_download_url(&cur)?;
             let mut r = agent.get(&encoded).call().map_err(|e| explain(e, "download"))?;
             let status = r.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -385,7 +419,7 @@ pub fn download(
                     .get("location")
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| anyhow!("redirect without Location header while downloading {cur}"))?;
-                cur = resolve_redirect(&cur, loc)?;
+                cur = resolve_redirect(&encoded, loc)?;
                 let _ = r.body_mut();
                 continue;
             }
@@ -912,5 +946,35 @@ mod tests {
             1,
             "provably pinned public IP literal should reach proxy: {err_pub_ip}"
         );
+    }
+
+    #[test]
+    fn prepare_download_url_encodes_spaces_in_nexus_links_and_blocks_unsafe_urls() {
+        let raw = "https://chicago-premium.nexus-cdn.com/130/62552/4GB Patcher-62552-1-5-1618787921.7z?expires=1700000000&md5=example_signature&user_id=12345";
+        let prepared = prepare_download_url(raw).unwrap();
+        assert_eq!(
+            prepared,
+            "https://chicago-premium.nexus-cdn.com/130/62552/4GB%20Patcher-62552-1-5-1618787921.7z?expires=1700000000&md5=example_signature&user_id=12345"
+        );
+
+        let tricky = "https://cdn.example/130/58277/Patch #1 100% [x] é-1.7z?md5=a%2Bb&note=hi there";
+        assert_eq!(
+            prepare_download_url(tricky).unwrap(),
+            "https://cdn.example/130/58277/Patch%20%231%20100%25%20[x]%20%C3%A9-1.7z?md5=a%2Bb&note=hi%20there"
+        );
+
+        for bad in [
+            "https://cdn.example/mod\r\n.zip",
+            "https://cdn.example/mod\t.zip",
+            "https://127.0.0.1 /mod.zip",
+            "https://cdn.example /mod.zip",
+            "https://evil.com\\@cdn.example/mod.zip",
+            "https://user@cdn.example/mod.zip",
+            "https://127.0.0.1#foo",
+            "http://cdn.example/4GB Patcher.7z",
+            "https://127.0.0.1/4GB Patcher.7z",
+        ] {
+            assert!(prepare_download_url(bad).is_err(), "accepted unsafe URL: {bad}");
+        }
     }
 }

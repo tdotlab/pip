@@ -1,6 +1,6 @@
 {
   "name": "pip-desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pip: New Vegas modlists for Mod Organizer 2",
   "private": true,
   "type": "module",

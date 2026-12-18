@@ -21,9 +21,9 @@ you press Play. Your own saves and your game's settings are left alone.
 
 Download from https://github.com/tdotlab/pip/releases, one of:
 
-- `Pip_0.1.0_x64-setup.exe`: a normal installer with a Start menu entry and
+- `Pip_0.1.1_x64-setup.exe`: a normal installer with a Start menu entry and
   an uninstaller.
-- `Pip-0.1.0-portable.zip`: no install. Unzip it anywhere and run
+- `Pip-0.1.1-portable.zip`: no install. Unzip it anywhere and run
   `pip-desktop.exe`. Keep `7z.exe` and `7z.dll` in the same folder; Pip
   unpacks mods with them.
 
