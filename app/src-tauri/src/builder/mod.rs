@@ -34,7 +34,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
-const EXAMPLE: &str = include_str!("../../../../recipes/examples/vnv-utilities.toml");
+pub(crate) const EXAMPLE: &str = include_str!("../../../../recipes/examples/vnv-utilities.toml");
 
 /// The port the sign-in callback asks for first (any free port works).
 const LOGIN_PORT: u16 = 1460;

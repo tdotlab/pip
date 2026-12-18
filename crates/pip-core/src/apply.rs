@@ -990,7 +990,9 @@ fn check_game_root_recovery_conflicts(journal: &GameRootJournal, inst: &Instance
             if fingerprint != journal.previous_fingerprint.as_ref()
                 && (fingerprint != Some(&journal.new_fingerprint) || !journal.previous_record_captured)
             {
-                conflicts.push("state record changed or previous record is unavailable; manual reconciliation required".into());
+                conflicts.push(
+                    "state record changed or previous record is unavailable; manual reconciliation required".into(),
+                );
             }
         }
     }
@@ -1490,10 +1492,13 @@ fn atomic_game_root_copy(src: &Path, target: &Path) -> Result<()> {
             Err(e) => return Err(e.into()),
         };
         crate::paths::clear_readonly(target);
-        if let Err(err) = test_failure("rename-after-readonly").and_then(|_| fs::rename(&temp, target).map_err(Into::into)) {
+        if let Err(err) =
+            test_failure("rename-after-readonly").and_then(|_| fs::rename(&temp, target).map_err(Into::into))
+        {
             if let Some(permissions) = original_permissions {
-                fs::set_permissions(target, permissions)
-                    .with_context(|| format!("rename failed ({err:#}) and restoring permissions on {} failed", target.display()))?;
+                fs::set_permissions(target, permissions).with_context(|| {
+                    format!("rename failed ({err:#}) and restoring permissions on {} failed", target.display())
+                })?;
             }
             return Err(err);
         }
@@ -1732,7 +1737,12 @@ fn check_mod_folder_name(name: &str) -> Result<()> {
 fn acquire_operation_lock(inst: &Instance) -> Result<fs::File> {
     fs::create_dir_all(inst.pip_dir())?;
     let path = inst.pip_dir().join("operation.lock");
-    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
         .with_context(|| format!("opening instance operation lock {}", path.display()))?;
     file.try_lock().with_context(|| format!("another instance operation is running (lock {})", path.display()))?;
     Ok(file)
@@ -1862,11 +1872,19 @@ pub fn apply(lock: &Lock, inst: &Instance, remote: &dyn Remote, opts: &Options, 
             report.up_to_date.push(m.name.clone());
             continue;
         }
-        if m.target == Target::Data && mod_dir.exists() && let Some(record) = rec {
-            let unchanged = record.installed_digest.as_ref().is_some_and(|expected|
-                dir_fingerprint(&mod_dir).is_ok_and(|actual| actual == *expected));
+        if m.target == Target::Data
+            && mod_dir.exists()
+            && let Some(record) = rec
+        {
+            let unchanged = record
+                .installed_digest
+                .as_ref()
+                .is_some_and(|expected| dir_fingerprint(&mod_dir).is_ok_and(|actual| actual == *expected));
             if !unchanged && !opts.allow_foreign() {
-                bail!("mods\\{} is modified or its installed contents are unverified; back up your edits or pass --force/--replace-foreign to replace it (the old folder will be kept in .pip-mod-backups)", m.name);
+                bail!(
+                    "mods\\{} is modified or its installed contents are unverified; back up your edits or pass --force/--replace-foreign to replace it (the old folder will be kept in .pip-mod-backups)",
+                    m.name
+                );
             }
         }
         let owned = state
@@ -3564,7 +3582,8 @@ pub(crate) mod tests {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 assert!(root.join("release").exists(), "parent timed out");
-            }).unwrap();
+            })
+            .unwrap();
             return;
         }
         let t = tempfile::tempdir().unwrap();
@@ -3572,10 +3591,13 @@ pub(crate) mod tests {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "apply::tests::cross_process_apply_blocks_apply_and_recovery", "--nocapture"])
             .env("PIP_LOCK_TEST_CHILD", t.path())
-            .spawn().unwrap();
+            .spawn()
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         while !t.path().join("ready").exists() && Instant::now() < deadline {
-            if let Some(status) = child.try_wait().unwrap() { panic!("child exited early: {status}"); }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("child exited early: {status}");
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(t.path().join("ready").exists(), "child did not reach install");
@@ -3938,17 +3960,24 @@ pub(crate) mod tests {
         let journal: GameRootJournal = serde_json::from_value(serde_json::json!({
             "kind": "game-root", "mod": "mod", "target": t.path(),
             "rollback_dir": t.path().join("rollback"), "new_fingerprint": "new", "instructions": "test"
-        })).unwrap();
+        }))
+        .unwrap();
         let plan = GameRootPlan { sources: vec![("target".into(), src, target.clone())], journal, notes: vec![] };
         for point in ["copy-interrupted", "copy-before-rename"] {
             for existing in [false, true] {
-                if existing { fs::write(&target, b"old user content").unwrap(); }
-                else if target.exists() { fs::remove_file(&target).unwrap(); }
+                if existing {
+                    fs::write(&target, b"old user content").unwrap();
+                } else if target.exists() {
+                    fs::remove_file(&target).unwrap();
+                }
                 FAIL_AT.with(|f| f.set(point));
                 assert!(execute_game_root(&plan).is_err());
                 FAIL_AT.with(|f| f.set(""));
-                if existing { assert_eq!(fs::read(&target).unwrap(), b"old user content"); }
-                else { assert!(!target.exists()); }
+                if existing {
+                    assert_eq!(fs::read(&target).unwrap(), b"old user content");
+                } else {
+                    assert!(!target.exists());
+                }
             }
         }
     }
@@ -3979,8 +4008,9 @@ pub(crate) mod tests {
         let report = apply(&lock2, &inst, &r2, &opts, &|_| {}).unwrap();
         assert_eq!(fs::read(inst.mods_dir.join("Mod/a.txt")).unwrap(), b"new");
         let backup_root = inst.mods_dir.parent().unwrap().join(".pip-mod-backups");
-        assert!(fs::read_dir(backup_root).unwrap().any(|entry|
-            entry.ok().is_some_and(|e| fs::read(e.path().join("user.txt")).ok().as_deref() == Some(b"user"))));
+        assert!(fs::read_dir(backup_root).unwrap().any(|entry| {
+            entry.ok().is_some_and(|e| fs::read(e.path().join("user.txt")).ok().as_deref() == Some(b"user"))
+        }));
         assert!(report.notes.iter().any(|n| n.contains("previous folder moved")));
     }
 

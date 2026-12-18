@@ -170,27 +170,45 @@ pub async fn open_recipe(app: AppHandle, state: State<'_, Builder>) -> Result<Op
 
 /// Make an empty recipe in Pip's packs folder and open it.
 #[tauri::command]
-pub async fn new_pack(state: State<'_, Builder>) -> Result<PackView, String> {
+pub async fn new_pack(state: State<'_, Builder>, starter: Option<bool>) -> Result<PackView, String> {
     let builder = state.inner().clone();
     blocking(move || {
         let _gate = builder.idle()?;
-        let dir = config::config_dir()?.join("packs");
-        std::fs::create_dir_all(&dir)?;
-        let (name, path) = (1..)
-            .map(|n| if n == 1 { "New pack".to_string() } else { format!("New pack {n}") })
-            .map(|n| {
-                let p = dir.join(format!("{n}.toml"));
-                (n, p)
-            })
-            .find(|(_, p)| !p.exists())
-            .unwrap();
-        std::fs::write(&path, format!("[pack]\nname = \"{name}\"\n"))?;
+        let path = create_pack(&config::config_dir()?.join("packs"), starter.unwrap_or(false))?;
         let mut s = Settings::load_checked()?;
         s.remember(&path);
         s.save()?;
         pack_view(&s, &path)
     })
     .await
+}
+
+/// Write a new recipe into `dir` under the first free name: an empty pack, or
+/// the bundled VNV Utilities recipe (the one tested end to end) as a start.
+fn create_pack(dir: &Path, starter: bool) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let base = if starter { "VNV Utilities" } else { "New pack" };
+    for n in 1..1000 {
+        let name = if n == 1 { base.to_string() } else { format!("{base} {n}") };
+        let path = dir.join(format!("{name}.toml"));
+        let text = if starter {
+            crate::builder::EXAMPLE.replacen("name = \"VNV Utilities\"", &format!("name = \"{name}\""), 1)
+        } else {
+            format!("[pack]\nname = \"{name}\"\n")
+        };
+        // create_new: never overwrite a pack, even one made since the check.
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(text.as_bytes())?;
+                f.sync_all()?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("too many packs named {base} in {}", dir.display())
 }
 
 #[derive(Serialize)]
@@ -423,7 +441,8 @@ fn inspect_recovery_for(inst: &Instance) -> Result<Option<InspectedRecovery>> {
         return Ok(None);
     }
     let before = recovery_identity(inst)?;
-    let pending = apply::inspect_pending_install(inst)?.ok_or_else(|| anyhow!("recovery journal disappeared during inspection"))?;
+    let pending = apply::inspect_pending_install(inst)?
+        .ok_or_else(|| anyhow!("recovery journal disappeared during inspection"))?;
     let after = recovery_identity(inst)?;
     if before != after {
         bail!("recovery journal changed during inspection; review it again");
@@ -458,7 +477,11 @@ pub async fn pending_recovery() -> Result<Option<InspectedRecovery>, String> {
 
 /// Explicitly recover an interrupted game-root installation after user confirmation.
 #[tauri::command]
-pub async fn recover_pending(state: State<'_, Builder>, confirm: bool, identity: String) -> Result<apply::RecoveryReport, String> {
+pub async fn recover_pending(
+    state: State<'_, Builder>,
+    confirm: bool,
+    identity: String,
+) -> Result<apply::RecoveryReport, String> {
     let builder = state.inner().clone();
     blocking(move || {
         let _gate = builder.idle()?;
@@ -486,7 +509,11 @@ fn replacement_allowed(approval: Option<&ReplacementApproval>, recipe: &Path, in
 
 /// Plan (when the recipe changed since its lock), then download and install.
 #[tauri::command]
-pub async fn install(app: AppHandle, state: State<'_, Builder>, approval: Option<ReplacementApproval>) -> Result<InstallResult, String> {
+pub async fn install(
+    app: AppHandle,
+    state: State<'_, Builder>,
+    approval: Option<ReplacementApproval>,
+) -> Result<InstallResult, String> {
     let builder = state.inner().clone();
     blocking(move || {
         let _gate = builder.idle()?;
@@ -644,6 +671,25 @@ pub async fn folders() -> Result<Folders, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_packs_never_overwrite_and_the_starter_is_a_valid_recipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = create_pack(dir.path(), false).unwrap();
+        let b = create_pack(dir.path(), false).unwrap();
+        assert_eq!(a.file_name().unwrap(), "New pack.toml");
+        assert_eq!(b.file_name().unwrap(), "New pack 2.toml");
+        let s1 = create_pack(dir.path(), true).unwrap();
+        let s2 = create_pack(dir.path(), true).unwrap();
+        assert_eq!(s2.file_name().unwrap(), "VNV Utilities 2.toml");
+        for p in [&a, &s1, &s2] {
+            let r = pip_core::recipe::Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+            r.validate().unwrap();
+        }
+        let r2 = pip_core::recipe::Recipe::parse(&std::fs::read_to_string(&s2).unwrap()).unwrap();
+        assert_eq!(r2.pack.name, "VNV Utilities 2");
+        assert!(r2.mods.len() > 10);
+    }
 
     #[test]
     fn replacement_approval_is_bound_to_pack_and_instance() {

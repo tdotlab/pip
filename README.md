@@ -88,6 +88,10 @@ an install or update still needs the archive.
 
 ## Desktop app (preview)
 
+Windows builds are on the [releases page](https://github.com/tdotlab/pip/releases):
+an installer and a portable zip, both with 7-Zip included. `docs/FRIEND.md`
+is the getting-started guide for someone who is not building from source.
+
 `app/` is a Tauri 2 + Svelte 5 desktop app: an MO2-style mod list over
 `pip-core` (install, turn mods on and off, play through MO2) with Builder, an
 assistant that drafts changes to the pack for you to accept or discard. Builder
@@ -104,6 +108,10 @@ npm install
 npm run dev            # the window's front end in a browser, http://127.0.0.1:1430
 npx tauri build --no-bundle   # app/src-tauri/target/release/pip-desktop.exe
 ```
+
+The release installer bundles 7-Zip from `app/src-tauri/vendor/7zip/`
+(`7z.exe`, `7z.dll`, `7-Zip-License.txt`; not committed): `npx tauri
+build --config src-tauri/tauri.release.conf.json`.
 
 `#signed-out`, `#welcome` and `#new` on the dev URL show Builder's first-run
 states. In that preview, a message containing "limit" shows the usage-limit card.

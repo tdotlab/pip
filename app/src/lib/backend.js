@@ -40,8 +40,9 @@ export async function openRecipe() {
   return null;
 }
 
-export async function newPack() {
-  if (inApp) return invoke("new_pack");
+export async function newPack(starter = false) {
+  if (inApp) return invoke("new_pack", { starter });
+  if (starter) return { ...structuredClone(mock), name: "VNV Utilities", path: "C:\\Packs\\VNV Utilities.toml" };
   return { name: "New pack", description: null, path: "C:\\Packs\\New pack.toml", planned: false, installedPack: null, mods: [] };
 }
 

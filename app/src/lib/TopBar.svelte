@@ -1,5 +1,5 @@
 <script>
-  import { app, pack, builder, install, toInstall, toApply, fixLoadOrder, play, selectPack, openRecipe, newPack } from "./state.svelte.js";
+  import { app, pack, builder, install, toInstall, toApply, fixLoadOrder, play, selectPack, openRecipe, newPack, starterPack } from "./state.svelte.js";
   import { bytes, modSize, plural } from "./format.js";
   import Menu from "./Menu.svelte";
 
@@ -23,6 +23,7 @@
     })),
     ...(app.packs.length ? [{ separator: true }] : []),
     { label: "New pack", onselect: newPack },
+    { label: "New pack from VNV Utilities", onselect: starterPack },
     { label: "Open a recipe file…", onselect: openRecipe },
   ]);
 </script>

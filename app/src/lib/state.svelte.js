@@ -238,7 +238,8 @@ async function switchTo(get) {
 
 export const selectPack = (path) => switchTo(() => backend.selectPack(path));
 export const openRecipe = () => switchTo(backend.openRecipe);
-export const newPack = () => switchTo(backend.newPack);
+export const newPack = () => switchTo(() => backend.newPack(false));
+export const starterPack = () => switchTo(() => backend.newPack(true));
 
 export function selectMod(name) {
   pack.selected = name;

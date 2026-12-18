@@ -19,16 +19,31 @@ you press Play. Your own saves and your game's settings are left alone.
 
 ## Install
 
-Run `Pip_0.1.0_x64-setup.exe`. Windows will say the publisher is unknown,
-because the installer is not signed. Click More info, then Run anyway.
-7-Zip comes with it; you do not need to install it yourself.
+Download from https://github.com/tdotlab/pip/releases, one of:
+
+- `Pip_0.1.0_x64-setup.exe`: a normal installer with a Start menu entry and
+  an uninstaller.
+- `Pip-0.1.0-portable.zip`: no install. Unzip it anywhere and run
+  `pip-desktop.exe`. Keep `7z.exe` and `7z.dll` in the same folder; Pip
+  unpacks mods with them.
+
+Windows will say the publisher is unknown, because Pip is not signed. Click
+More info, then Run anyway. 7-Zip comes with both; you do not need to install
+it yourself.
 
 ## First run
 
 Open the Setup tab. It shows which MO2 instance Pip found and whether Nexus is
-connected and Premium. Fix anything flagged there, then open a pack on the
-Mods tab and press Install. Close MO2 and the game first. Pip backs up your
-MO2 profile before it changes anything.
+connected and Premium. Fix anything flagged there.
+
+Then, on the Mods tab, press Start from VNV Utilities. That is the engine
+fixes and script extenders from the Viva New Vegas guide, the list Pip has been
+tested with from install to a new game. Press Install. Close MO2 and the game
+first. Pip backs up your MO2 profile before it changes anything.
+
+A few entries are steps for you rather than files, such as running the 4GB
+patcher once; the list marks them, and you tick them off when they are done.
+Then press Play. Add mods yourself, or ask Builder.
 
 ## If something goes wrong
 

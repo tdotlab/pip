@@ -205,3 +205,12 @@ families); other providers' lists are used as given, minus models that say
 they cannot call tools. There is no device-code ("enter this 9-digit code") sign-in: OpenAI's
 documented flow for open-source apps is browser plus a loopback callback only,
 and the code flow Codex CLI offers belongs to Codex's own client.
+
+**A new pack can start from the bundled VNV Utilities recipe.** The desktop
+app's empty state offered only an empty pack or a recipe file, so someone with
+no recipe and no AI account had nothing to install. `new_pack` with
+`starter` writes `recipes/examples/vnv-utilities.toml` (compiled in, the
+same text Builder gets as its example) under the first free name, opened with
+`create_new` so it never overwrites a pack. It is the list that has been
+installed and played end to end; the larger content list stays out until it is
+a recipe file in the repo.

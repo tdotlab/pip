@@ -228,6 +228,16 @@ Verified after audit hardening, 2026-12-07:
   bundle (`ort-wasm-simd-threaded.asyncify-*.wasm` at ~26.86 MB + `.mjs` glue,
   no duplicate variants).
 
+### Release 0.1.0
+
+2026-12-18: tagged `v0.1.0` with an NSIS installer and a portable zip, both
+carrying 7-Zip. Offline tests, clippy and the front-end tests pass; the
+installer was unpacked and its files checked. Not checked: installing or
+running it on a computer other than the author's, or with a fresh Windows
+account (SmartScreen, WebView2 already present on Windows 11). The "Start from
+VNV Utilities" button is offline-tested (valid recipe, never overwrites) and
+seen on the browser mock, not yet clicked in the desktop app.
+
 ### Builder on an API key, unverified
 
 Added 2026-12-12: offline tests cover the key's shape check, storage, use in

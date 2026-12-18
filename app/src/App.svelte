@@ -1,6 +1,6 @@
 <script>
   import { onMount } from "svelte";
-  import { app, pack, loadAll, initBuilder, openThread, builder, openRecipe, newPack, refreshSetup, refreshPlugins, openExternalUrl, refreshPendingRecovery, reviewPendingRecovery, cancelPendingRecovery, confirmPendingRecovery, confirmReplaceFolders, cancelReplaceFolders } from "./lib/state.svelte.js";
+  import { app, pack, loadAll, initBuilder, openThread, builder, openRecipe, newPack, starterPack, refreshSetup, refreshPlugins, openExternalUrl, refreshPendingRecovery, reviewPendingRecovery, cancelPendingRecovery, confirmPendingRecovery, confirmReplaceFolders, cancelReplaceFolders } from "./lib/state.svelte.js";
   import { inApp } from "./lib/backend.js";
   import { cancelRecording } from "./lib/speech.svelte.js";
   import TopBar from "./lib/TopBar.svelte";
@@ -198,9 +198,11 @@
         <div class="empty">
           <h2>No pack open</h2>
           <p class="weak">A pack is a recipe file: the list of mods, in order, with why each one is there.</p>
+          <p class="weak">New here? Start from VNV Utilities: the engine fixes and script extenders every New Vegas list begins with, from the Viva New Vegas guide.</p>
           <div class="row">
-            <button class="btn primary" onclick={openRecipe}>Open a recipe file…</button>
-            <button class="btn" onclick={newPack}>New pack</button>
+            <button class="btn primary" onclick={starterPack}>Start from VNV Utilities</button>
+            <button class="btn" onclick={openRecipe}>Open a recipe file…</button>
+            <button class="btn" onclick={newPack}>Empty pack</button>
           </div>
         </div>
       {:else if app.tab === "mods"}<Mods />

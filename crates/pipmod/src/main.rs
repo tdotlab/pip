@@ -564,7 +564,11 @@ fn run(cli: Cli) -> Result<i32> {
                             s += &format!("  Would restore ({}): {}\n", all.len(), all.join(", "));
                         }
                         if !p.created.is_empty() {
-                            s += &format!("  Would remove newly created ({}): {}\n", p.created.len(), p.created.join(", "));
+                            s += &format!(
+                                "  Would remove newly created ({}): {}\n",
+                                p.created.len(),
+                                p.created.join(", ")
+                            );
                         }
                         for c in &p.conflicts {
                             s += &format!("  CONFLICT: {c}\n");
