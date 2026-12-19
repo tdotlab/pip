@@ -116,8 +116,8 @@ app-server, so nothing else has to be installed and Pip decides exactly what the
 model can do. Sign-in is OpenAI's official "Sign in with ChatGPT" for local
 apps, which gives Pip its own registration and usage limit. Borrowing the Codex
 CLI's client ID and private backend would also work today, but it poses as
-another product and can be cut off without notice. The cost: the official route
-is new, and Pip has not run it live yet.
+another product and can be cut off without notice. Live browser sign-in has
+now been verified (2026-12-18).
 
 **Builder's permissions are its tool list.** Inside Codex's Windows sandbox,
 Builder could not read MO2 or the Nexus login, and a looser sandbox would have
@@ -214,3 +214,13 @@ same text Builder gets as its example) under the first free name, opened with
 `create_new` so it never overwrites a pack. It is the list that has been
 installed and played end to end; the larger content list stays out until it is
 a recipe file in the repo.
+
+**Desktop installs reuse unchanged Nexus entries from the lock.** Toggling a
+mod off or on, editing notes or FOMOD choices, or reordering mods in the desktop
+app should not trigger a full Nexus round trip. `LockedMod.nexus_files` records
+the recipe's `files` selectors when a Nexus mod is resolved (omitted for
+non-Nexus and legacy locks, excluded from `fingerprint()` so existing installs
+stay current). Desktop installs call `lock::plan_reusing_lock`, which skips
+Nexus when the mod ID, `files` selectors, and whether the mod expects files are
+unchanged, and preserves locked Nexus data across disable/re-enable toggles.
+`pipmod plan` continues to call `lock::plan`, refreshing all enabled Nexus mods.

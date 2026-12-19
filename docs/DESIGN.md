@@ -54,8 +54,9 @@ and paths. Body 14 px, tabular numbers. No all-caps labels.
 Builder is Pip's own agent on the person's ChatGPT plan. The panel is part of
 the app, not a pasted chat window.
 
-- Sign-in is "Continue with ChatGPT" through the browser. There is no API-key
-  path in the app.
+- Sign-in is "Continue with ChatGPT" through the browser, or an API key
+  ("Use an API key instead": OpenAI, OpenRouter, Meta's Llama API, or a custom
+  Chat Completions address).
 - OpenAI's rules for plan use: a one-time notice after the first sign-in
   ("You're using your ChatGPT plan"), "Using ChatGPT plan" with Manage usage
   under the composer, and a "Usage limit reached" card with Manage usage as its

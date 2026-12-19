@@ -98,8 +98,7 @@ assistant that drafts changes to the pack for you to accept or discard. Builder
 is Pip's own agent running on your ChatGPT plan ("Continue with ChatGPT") or an
 API key (OpenAI, OpenRouter, Meta's Llama API, or any Chat Completions
 address); there is nothing else to install. It can change only the open recipe, reads MO2
-without writing to it, and cannot run programs. The live sign-in has not been
-tried yet. In a browser the front end runs on mock data. Design notes are in
+without writing to it, and cannot run programs. In a browser the front end runs on mock data. Design notes are in
 `docs/DESIGN.md`; what has been checked is in `docs/STATUS.md`.
 
 ```powershell

@@ -2195,6 +2195,7 @@ pub fn single_archive_lock(
             enabled: true,
             nexus_mod: None,
             nexus_name: None,
+            nexus_files: None,
             version: None,
             author: None,
             files: vec![crate::lock::LockedFile {

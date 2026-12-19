@@ -5,7 +5,7 @@ first round with real FOMOD installers, and launches: New Vegas started a new
 game from a Pip-built instance, passed the VNV utility checker and saved, and a
 larger list with the guide's bug fixes and an MCM mod played into Goodsprings.
 The desktop app is wired to pip-core, and Builder runs on Pip's own agent; its
-live ChatGPT sign-in is untested.
+live ChatGPT sign-in works (2026-12-18).
 
 ## Verified
 
@@ -238,6 +238,15 @@ account (SmartScreen, WebView2 already present on Windows 11). The "Start from
 VNV Utilities" button is offline-tested (valid recipe, never overwrites) and
 seen on the browser mock, not yet clicked in the desktop app.
 
+### Builder live ChatGPT sign-in and incremental lock reuse
+
+- Live ChatGPT sign-in ("Continue with ChatGPT") in the desktop app,
+  2026-12-18: browser sign-in worked and Builder ran against OpenAI.
+- Incremental lock reuse for desktop installs (`lock::plan_reusing_lock` and
+  `pack::resolve_install_lock`), 2026-12-18: offline-tested across toggling mods
+  off/on, changing FOMOD choices or notes, adding or changing a single Nexus
+  mod, legacy locks without `nexus_files`, and removing `files` selectors.
+
 ### Builder on an API key, unverified
 
 Added 2026-12-12: offline tests cover the key's shape check, storage, use in
@@ -256,15 +265,13 @@ picker on the mock. Not tried against any real service:
 - No retry or degrade path on Chat Completions beyond the shared backoff; a
   provider with no `/models` list is refused when the key is saved.
 
-### Builder, unverified against OpenAI
+### Builder on ChatGPT plan, remaining unverified details
 
-Built from OpenAI's "Sign in with ChatGPT" documentation. None of it has run
-against the real service:
+Built from OpenAI's "Sign in with ChatGPT" documentation. Live browser sign-in
+and running Builder worked on 2026-12-18. These specific details have not yet
+been explicitly checked:
 
-- The first sign-in: dynamic client registration, the loopback callback, ID
-  token checks, refresh and revocation.
-- Whether the Responses route accepts a new local app at once. A 503 until
-  OpenAI enables it is possible.
+- Token refresh and revocation paths.
 - The tool namespace, reasoning summaries, replaying encrypted reasoning, and
   hosted web search. The request drops a feature the server names as
   unsupported.
@@ -289,8 +296,5 @@ against the real service:
 - Register Pip as a Nexus application, and later its own Nexus login (OAuth),
   before Pip is shared beyond private testing (see DECISIONS).
 - Check the VNV example against the current guide (order, files, new entries).
-- Sign in from the app with a real ChatGPT account and run a turn that
-  searches Nexus, reads the guide and edits the recipe.
-- Desktop app: re-planning after a single toggle costs a Nexus round trip;
-  reuse the lock for mods whose entries did not change.
+- Check `fetch_page` against Nexus and try Builder's API-key providers live.
 - Later: an installer.

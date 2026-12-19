@@ -177,6 +177,11 @@ fn entry_matches_lock(m: &ModEntry, l: &LockedMod) -> bool {
         let base = Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         return l.files.len() == 1 && l.files[0].local.is_some() && l.files[0].file_name.eq_ignore_ascii_case(&base);
     }
+    if m.nexus.is_some()
+        && let Some(prev_files) = &l.nexus_files
+    {
+        return prev_files == &m.files && !l.files.is_empty();
+    }
     if m.files.is_empty() {
         return l.files.len() == 1;
     }
@@ -632,5 +637,32 @@ mod tests {
         let d = t.path().join("nvse_1_4.dll");
         fs::write(&d, &dll).unwrap();
         assert_eq!(file_version(&d).as_deref(), Some("6.4.9"));
+    }
+
+    #[test]
+    fn removing_file_selector_on_stale_lock_marks_mod_for_update() {
+        let t = tempfile::tempdir().unwrap();
+        let inst = instance(t.path());
+        let arch = t.path().join("archives");
+        fs::create_dir_all(&arch).unwrap();
+        make_zip(&arch.join("opt.zip"), &[("opt.txt", b"opt")]);
+        let mut r = FakeRemote::default();
+        r.add(1, "A", vec![(11, "Main", "main.zip", None), (12, "Optional", "opt.zip", Some(arch.join("opt.zip")))]);
+        let recipe = t.path().join("pack.toml");
+        fs::write(&recipe, "[pack]\nname = \"P\"\n\n[[mod]]\nname = \"A\"\nnexus = 1\nfiles = [\"Optional\"]\n")
+            .unwrap();
+
+        let (lock, _) = plan(&recipe, &r).unwrap();
+        lock.save(&lock::lock_path(&recipe)).unwrap();
+        apply(&lock, &inst, &r, &Options::default(), &|_| {}).unwrap();
+        let v1 = pack(&recipe, Some(&inst), None).unwrap();
+        assert_eq!(v1.mods[0].status, Status::Installed);
+
+        // Removing `files = ["Optional"]` back to empty makes the lock stale;
+        // `nexus_files` ensures the mod is shown as Update instead of Installed.
+        fs::write(&recipe, "[pack]\nname = \"P\"\n\n[[mod]]\nname = \"A\"\nnexus = 1\n").unwrap();
+        let v2 = pack(&recipe, Some(&inst), None).unwrap();
+        assert!(!v2.planned);
+        assert_eq!(v2.mods[0].status, Status::Update);
     }
 }

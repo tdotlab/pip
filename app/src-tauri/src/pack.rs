@@ -507,6 +507,28 @@ fn replacement_allowed(approval: Option<&ReplacementApproval>, recipe: &Path, in
     Ok(true)
 }
 
+fn resolve_install_lock<F, G>(recipe_path: &Path, mut on_plan: F, make_remote: G) -> Result<Lock>
+where
+    F: FnMut(),
+    G: FnOnce() -> Result<Box<dyn Remote>>,
+{
+    if let Some(l) = load_fresh_lock(recipe_path) {
+        return Ok(l);
+    }
+    Recipe::load(recipe_path)?.validate()?;
+    let lp = lock::lock_path(recipe_path);
+    let needs_plan_nexus = lock::needs_nexus_plan(recipe_path, true)?;
+    let (l, _) = if needs_plan_nexus {
+        on_plan();
+        let remote = make_remote()?;
+        lock::plan_reusing_lock(recipe_path, remote.as_ref()).context("planning the pack against Nexus")?
+    } else {
+        lock::plan_reusing_lock(recipe_path, &Nexus::new("")).context("planning the pack")?
+    };
+    l.save(&lp)?;
+    Ok(l)
+}
+
 /// Plan (when the recipe changed since its lock), then download and install.
 #[tauri::command]
 pub async fn install(
@@ -527,24 +549,14 @@ pub async fn install(
         if let Some(why) = mo2::check_busy()? {
             bail!("{why}.");
         }
-        let lp = lock::lock_path(&path);
-        let parsed = Recipe::load(&path)?;
-        let lock = match load_fresh_lock(&path) {
-            Some(l) => l,
-            None => {
+        let lock = resolve_install_lock(
+            &path,
+            || {
                 let _ =
                     app.emit("install-progress", Progress { phase: "plan", current: String::new(), done: 0, total: 0 });
-                let needs_plan_nexus = parsed.mods.iter().any(|m| m.enabled && m.nexus.is_some());
-                let (l, _) = if needs_plan_nexus {
-                    let nexus = Nexus::from_config()?;
-                    lock::plan(&path, &nexus).context("planning the pack against Nexus")?
-                } else {
-                    lock::plan(&path, &Nexus::new("")).context("planning the pack")?
-                };
-                l.save(&lp)?;
-                l
-            }
-        };
+            },
+            || Ok(Box::new(Nexus::from_config()?)),
+        )?;
         let needs_fetch_nexus = apply::needs_nexus_fetch(&lock, &state, &inst, s.profile.as_deref(), false);
         let nexus = if needs_fetch_nexus { Nexus::from_config()? } else { Nexus::new("") };
         let total: u64 = lock
@@ -803,5 +815,127 @@ mod tests {
         let err = format!("{:#}", recover_pending_for(&inst, false, "").unwrap_err());
         assert!(err.contains("explicit user confirmation"), "{err}");
         assert!(inst_dir.join("pip/pending-mod-install.json").exists());
+    }
+
+    struct StubRemote {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    impl Remote for StubRemote {
+        fn mod_info(&self, mod_id: u64) -> Result<ModInfo> {
+            self.calls.lock().unwrap().push(mod_id);
+            Ok(serde_json::from_value(serde_json::json!({
+                "mod_id": mod_id, "name": format!("Mod {mod_id}"), "version": "1.0", "available": true
+            }))?)
+        }
+        fn mod_files(&self, mod_id: u64) -> Result<Vec<NexusFile>> {
+            Ok(vec![NexusFile {
+                file_id: mod_id * 10,
+                name: format!("Mod {mod_id}"),
+                version: Some("1.0".into()),
+                category_name: Some("MAIN".into()),
+                category_id: Some(1),
+                is_primary: true,
+                size_in_bytes: Some(1024),
+                size_kb: None,
+                file_name: format!("mod-{mod_id}.7z"),
+                uploaded_timestamp: 0,
+                description: None,
+            }])
+        }
+        fn fetch_nexus(&self, _mod_id: u64, _file_id: u64, _dest: &Path, _expected: Option<u64>) -> Result<u64> {
+            bail!("not used")
+        }
+        fn fetch_url(&self, _url: &str, _dest: &Path, _expected: Option<u64>) -> Result<u64> {
+            bail!("not used")
+        }
+    }
+
+    #[test]
+    fn resolve_install_lock_skips_nexus_on_toggles_and_queries_only_new_mods() {
+        let t = tempfile::tempdir().unwrap();
+        let recipe = t.path().join("pack.toml");
+        std::fs::write(
+            &recipe,
+            "[pack]\nname = \"P\"\n\n[[mod]]\nname = \"One\"\nnexus = 1\n\n[[mod]]\nname = \"Two\"\nnexus = 2\n",
+        )
+        .unwrap();
+
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut plan_events = 0;
+        let mut remote_builds = 0;
+        let lock1 = resolve_install_lock(
+            &recipe,
+            || plan_events += 1,
+            || {
+                remote_builds += 1;
+                Ok(Box::new(StubRemote { calls: calls.clone() }))
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_events, 1);
+        assert_eq!(remote_builds, 1);
+        assert_eq!(*calls.lock().unwrap(), vec![1, 2]);
+        assert_eq!(lock1.mods.len(), 2);
+
+        // Toggle off: neither on_plan nor make_remote should run.
+        recipe::set_enabled(&recipe, "One", false).unwrap();
+        calls.lock().unwrap().clear();
+        let mut plan_events = 0;
+        let mut remote_builds = 0;
+        let lock2 = resolve_install_lock(
+            &recipe,
+            || plan_events += 1,
+            || {
+                remote_builds += 1;
+                Ok(Box::new(StubRemote { calls: calls.clone() }))
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_events, 0);
+        assert_eq!(remote_builds, 0);
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!lock2.mods[0].enabled);
+
+        // Toggle back on: still zero Nexus calls.
+        recipe::set_enabled(&recipe, "One", true).unwrap();
+        let mut plan_events = 0;
+        let mut remote_builds = 0;
+        let lock3 = resolve_install_lock(
+            &recipe,
+            || plan_events += 1,
+            || {
+                remote_builds += 1;
+                Ok(Box::new(StubRemote { calls: calls.clone() }))
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_events, 0);
+        assert_eq!(remote_builds, 0);
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(lock3.mods[0].enabled);
+        assert_eq!(lock3.mods[0].files, lock1.mods[0].files);
+
+        // Adding a third Nexus mod only queries mod 3.
+        std::fs::write(
+            &recipe,
+            "[pack]\nname = \"P\"\n\n[[mod]]\nname = \"One\"\nnexus = 1\n\n[[mod]]\nname = \"Two\"\nnexus = 2\n\n[[mod]]\nname = \"Three\"\nnexus = 3\n",
+        )
+        .unwrap();
+        let mut plan_events = 0;
+        let mut remote_builds = 0;
+        let lock4 = resolve_install_lock(
+            &recipe,
+            || plan_events += 1,
+            || {
+                remote_builds += 1;
+                Ok(Box::new(StubRemote { calls: calls.clone() }))
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_events, 1);
+        assert_eq!(remote_builds, 1);
+        assert_eq!(*calls.lock().unwrap(), vec![3]);
+        assert_eq!(lock4.mods.len(), 3);
     }
 }

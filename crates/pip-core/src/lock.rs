@@ -5,7 +5,7 @@
 //! remembers a hash of its recipe; editing the recipe makes the lock stale.
 
 use crate::nexus::{ModInfo, Nexus, NexusFile, select_files};
-use crate::recipe::{ModEntry, Recipe, Target};
+use crate::recipe::{FileSel, ModEntry, Recipe, Target};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -85,6 +85,10 @@ pub struct LockedMod {
     /// The mod's title on Nexus, to catch a wrong ID at review time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nexus_name: Option<String>,
+    /// The recipe's `files` selectors when this Nexus mod was resolved.
+    /// `None` for non-Nexus mods, older locks, or mods that have never been resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nexus_files: Option<Vec<FileSel>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,13 +267,42 @@ fn same_local_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote, previous: Option<&LockedMod>) -> Result<LockedMod> {
+fn can_reuse_nexus(m: &ModEntry, old: &LockedMod) -> bool {
+    if m.nexus.is_none() || old.nexus_mod != m.nexus {
+        return false;
+    }
+    if old.nexus_files.as_deref() != Some(m.files.as_slice()) {
+        return false;
+    }
+    let wants_files = !(m.target == Target::Manual && m.files.is_empty());
+    let had_files = !(old.target == Target::Manual && old.nexus_files.as_deref() == Some(&[]));
+    if wants_files != had_files {
+        return false;
+    }
+    if wants_files {
+        if old.files.is_empty() || !old.files.iter().all(|f| f.file_id.is_some()) {
+            return false;
+        }
+    } else if !old.files.is_empty() {
+        return false;
+    }
+    true
+}
+
+fn plan_one(
+    m: &ModEntry,
+    recipe_dir: &Path,
+    remote: &dyn Remote,
+    previous: Option<&LockedMod>,
+    reuse_nexus: bool,
+) -> Result<LockedMod> {
     let mut lm = LockedMod {
         name: m.name.clone(),
         target: m.target,
         enabled: m.enabled,
         nexus_mod: m.nexus,
         nexus_name: None,
+        nexus_files: None,
         version: None,
         author: None,
         files: Vec::new(),
@@ -285,6 +318,11 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote, previous: Opti
                 lm.nexus_name = old.nexus_name.clone();
                 lm.version = old.version.clone();
                 lm.author = old.author.clone();
+                if can_reuse_nexus(m, old) {
+                    lm.files = old.files.clone();
+                    lm.nexus_files = old.nexus_files.clone();
+                    lm.warnings = old.warnings.clone();
+                }
             }
             if let Some(a) = &m.archive
                 && crate::paths::check_relative(a).is_ok()
@@ -302,6 +340,15 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote, previous: Opti
         return Ok(lm);
     }
     if let Some(id) = m.nexus {
+        if reuse_nexus && let Some(old) = previous.filter(|old| can_reuse_nexus(m, old)) {
+            lm.nexus_name = old.nexus_name.clone();
+            lm.nexus_files = old.nexus_files.clone();
+            lm.version = old.version.clone();
+            lm.author = old.author.clone();
+            lm.files = old.files.clone();
+            lm.warnings = old.warnings.clone();
+            return Ok(lm);
+        }
         let info = remote.mod_info(id)?;
         if !info.available {
             bail!("Nexus mod {id} is not available (status: {})", info.status.as_deref().unwrap_or("unknown"));
@@ -312,6 +359,7 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote, previous: Opti
         lm.nexus_name = info.name.clone();
         lm.version = info.version.clone();
         lm.author = info.author.clone();
+        lm.nexus_files = Some(m.files.clone());
         if m.target == Target::Manual && m.files.is_empty() {
             return Ok(lm); // A tool or patcher: the user downloads it by hand.
         }
@@ -405,6 +453,34 @@ fn plan_one(m: &ModEntry, recipe_dir: &Path, remote: &dyn Remote, previous: Opti
 /// Resolve every recipe entry. All problems are collected and reported
 /// together, so one run shows everything that needs fixing.
 pub fn plan(recipe_path: &Path, remote: &dyn Remote) -> Result<(Lock, Vec<String>)> {
+    plan_with(recipe_path, remote, false)
+}
+
+/// Resolve a recipe while reusing unchanged Nexus mod entries from the
+/// existing `<recipe>.lock.json`.
+pub fn plan_reusing_lock(recipe_path: &Path, remote: &dyn Remote) -> Result<(Lock, Vec<String>)> {
+    plan_with(recipe_path, remote, true)
+}
+
+/// True when planning `recipe_path` needs to contact Nexus.
+pub fn needs_nexus_plan(recipe_path: &Path, reuse_lock: bool) -> Result<bool> {
+    let recipe = Recipe::load(recipe_path)?;
+    let previous = if reuse_lock { Lock::load(&lock_path(recipe_path)).ok() } else { None };
+    Ok(recipe.mods.iter().any(|m| {
+        if !m.enabled || m.nexus.is_none() {
+            return false;
+        }
+        if !reuse_lock {
+            return true;
+        }
+        !previous
+            .as_ref()
+            .and_then(|lock| lock.mods.iter().find(|old| old.name.eq_ignore_ascii_case(&m.name)))
+            .is_some_and(|old| can_reuse_nexus(m, old))
+    }))
+}
+
+fn plan_with(recipe_path: &Path, remote: &dyn Remote, reuse_nexus: bool) -> Result<(Lock, Vec<String>)> {
     let text = std::fs::read_to_string(recipe_path).with_context(|| format!("reading {}", recipe_path.display()))?;
     let recipe: Recipe = toml::from_str(&text).with_context(|| format!("parsing {}", recipe_path.display()))?;
     let warnings = recipe.validate()?;
@@ -415,7 +491,7 @@ pub fn plan(recipe_path: &Path, remote: &dyn Remote) -> Result<(Lock, Vec<String
     for m in &recipe.mods {
         let old =
             previous.as_ref().and_then(|lock| lock.mods.iter().find(|old| old.name.eq_ignore_ascii_case(&m.name)));
-        match plan_one(m, dir, remote, old) {
+        match plan_one(m, dir, remote, old, reuse_nexus) {
             Ok(lm) => mods.push(lm),
             Err(e) => errors.push(format!("{} ({}): {e:#}", m.name, m.source_label())),
         }
@@ -445,6 +521,8 @@ pub(crate) mod tests {
         pub files: HashMap<u64, Vec<NexusFile>>,
         pub archives: HashMap<u64, PathBuf>,
         pub fetched: std::cell::RefCell<Vec<u64>>,
+        pub info_calls: std::cell::RefCell<Vec<u64>>,
+        pub file_calls: std::cell::RefCell<Vec<u64>>,
     }
 
     impl FakeRemote {
@@ -482,9 +560,11 @@ pub(crate) mod tests {
 
     impl Remote for FakeRemote {
         fn mod_info(&self, mod_id: u64) -> Result<ModInfo> {
+            self.info_calls.borrow_mut().push(mod_id);
             self.infos.get(&mod_id).cloned().ok_or_else(|| anyhow!("not found on Nexus (404)"))
         }
         fn mod_files(&self, mod_id: u64) -> Result<Vec<NexusFile>> {
+            self.file_calls.borrow_mut().push(mod_id);
             Ok(self.files.get(&mod_id).cloned().unwrap_or_default())
         }
         fn fetch_nexus(&self, _mod_id: u64, file_id: u64, dest: &Path, _e: Option<u64>) -> Result<u64> {
@@ -660,5 +740,152 @@ why = \"x\"
             .unwrap();
         let (lock3, _) = plan(&recipe, &FakeRemote::default()).unwrap();
         assert_eq!(lock3.mods[0].files, vec![original]);
+    }
+
+    #[test]
+    fn plan_reusing_lock_skips_nexus_for_unchanged_mods_and_toggles() {
+        let t = tempfile::tempdir().unwrap();
+        let mut r = FakeRemote::default();
+        r.add(1, "One", vec![(11, "One", "one.7z", None)]);
+        r.add(2, "Two", vec![(21, "Two", "two.7z", None)]);
+        r.files.get_mut(&1).unwrap()[0].size_in_bytes = Some(100);
+        r.files.get_mut(&2).unwrap()[0].size_in_bytes = Some(200);
+        let recipe = t.path().join("pack.toml");
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='One'\nnexus=1\n[[mod]]\nname='Two'\nnexus=2\n")
+            .unwrap();
+
+        let (lock1, _) = plan(&recipe, &r).unwrap();
+        let fp1 = lock1.mods[0].fingerprint();
+        let files1 = lock1.mods[0].files.clone();
+        assert_eq!(lock1.total_download_bytes(), 300);
+        lock1.save(&lock_path(&recipe)).unwrap();
+
+        // Toggle mod 1 off.
+        std::fs::write(
+            &recipe,
+            "[pack]\nname='P'\n[[mod]]\nname='One'\nnexus=1\nenabled=false\n[[mod]]\nname='Two'\nnexus=2\n",
+        )
+        .unwrap();
+        assert!(!needs_nexus_plan(&recipe, true).unwrap());
+        r.info_calls.borrow_mut().clear();
+        r.file_calls.borrow_mut().clear();
+        let (lock2, _) = plan_reusing_lock(&recipe, &r).unwrap();
+        assert!(r.info_calls.borrow().is_empty());
+        assert!(r.file_calls.borrow().is_empty());
+        assert_eq!(lock2.mods[0].files, files1);
+        assert_eq!(lock2.total_download_bytes(), 200);
+        lock2.save(&lock_path(&recipe)).unwrap();
+
+        // Toggle mod 1 back on.
+        std::fs::write(
+            &recipe,
+            "[pack]\nname='P'\n[[mod]]\nname='One'\nnexus=1\nenabled=true\n[[mod]]\nname='Two'\nnexus=2\n",
+        )
+        .unwrap();
+        assert!(!needs_nexus_plan(&recipe, true).unwrap());
+        let (lock3, _) = plan_reusing_lock(&recipe, &r).unwrap();
+        assert!(r.info_calls.borrow().is_empty());
+        assert!(r.file_calls.borrow().is_empty());
+        assert_eq!(lock3.mods[0].files, files1);
+        assert_eq!(lock3.mods[0].fingerprint(), fp1);
+        assert_eq!(lock3.total_download_bytes(), 300);
+    }
+
+    #[test]
+    fn plan_reusing_lock_refreshes_only_changed_or_added_nexus_mods() {
+        let t = tempfile::tempdir().unwrap();
+        let mut r = FakeRemote::default();
+        r.add(1, "One", vec![(11, "One", "one.7z", None)]);
+        r.add(2, "Two", vec![(21, "Two Main", "two.7z", None), (22, "Two Opt", "two-opt.7z", None)]);
+        r.files.get_mut(&2).unwrap()[0].is_primary = true;
+        r.add(3, "Three", vec![(31, "Three", "three.7z", None)]);
+        let recipe = t.path().join("pack.toml");
+        std::fs::write(
+            &recipe,
+            "[pack]\nname='P'\n[[mod]]\nname='One'\nnexus=1\nwhy='old'\n[[mod]]\nname='Two'\nnexus=2\n",
+        )
+        .unwrap();
+        let (lock1, _) = plan(&recipe, &r).unwrap();
+        lock1.save(&lock_path(&recipe)).unwrap();
+
+        // Edit mod 1's fomod + why (no Nexus change), edit mod 2's files, add mod 3.
+        std::fs::write(
+            &recipe,
+            "[pack]\nname='P'\n\
+             [[mod]]\nname='One'\nnexus=1\nwhy='new'\n[mod.fomod]\nCore=['Full']\n\
+             [[mod]]\nname='Two'\nnexus=2\nfiles=['Two Opt']\n\
+             [[mod]]\nname='Three'\nnexus=3\n",
+        )
+        .unwrap();
+        assert!(needs_nexus_plan(&recipe, true).unwrap());
+        r.info_calls.borrow_mut().clear();
+        r.file_calls.borrow_mut().clear();
+        let (lock2, _) = plan_reusing_lock(&recipe, &r).unwrap();
+        assert_eq!(*r.info_calls.borrow(), vec![2, 3]);
+        assert_eq!(*r.file_calls.borrow(), vec![2, 3]);
+        assert_eq!(lock2.mods[0].why.as_deref(), Some("new"));
+        assert_eq!(lock2.mods[0].fomod.get("Core"), Some(&vec!["Full".to_string()]));
+        assert_eq!(lock2.mods[1].files[0].file_id, Some(22));
+        assert_eq!(lock2.mods[2].files[0].file_id, Some(31));
+    }
+
+    #[test]
+    fn plan_reusing_lock_refreshes_legacy_lock_and_selector_or_target_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let mut r = FakeRemote::default();
+        r.add(1, "One", vec![(11, "One Main", "one.7z", None), (12, "Optional", "opt.7z", None)]);
+        r.files.get_mut(&1).unwrap()[0].is_primary = true;
+        let recipe = t.path().join("pack.toml");
+
+        // Legacy lock without nexus_files forces a refresh and populates nexus_files.
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='One'\nnexus=1\nfiles=['Optional']\n").unwrap();
+        let (mut lock, _) = plan(&recipe, &r).unwrap();
+        lock.mods[0].nexus_files = None;
+        lock.save(&lock_path(&recipe)).unwrap();
+        assert!(needs_nexus_plan(&recipe, true).unwrap());
+        r.info_calls.borrow_mut().clear();
+        let (lock, _) = plan_reusing_lock(&recipe, &r).unwrap();
+        assert_eq!(*r.info_calls.borrow(), vec![1]);
+        assert_eq!(lock.mods[0].nexus_files, Some(vec![FileSel::Name("Optional".into())]));
+        lock.save(&lock_path(&recipe)).unwrap();
+
+        // Removing files = ["Optional"] back to files = [] refreshes.
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='One'\nnexus=1\n").unwrap();
+        assert!(needs_nexus_plan(&recipe, true).unwrap());
+        r.info_calls.borrow_mut().clear();
+        let (lock, _) = plan_reusing_lock(&recipe, &r).unwrap();
+        assert_eq!(*r.info_calls.borrow(), vec![1]);
+        assert_eq!(lock.mods[0].files[0].file_id, Some(11));
+
+        // Switching a Manual Nexus mod (files = []) to Data fetches files.
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='Tool'\nnexus=1\ntarget='manual'\nsteps='Run it.'\n")
+            .unwrap();
+        let (manual_lock, _) = plan(&recipe, &r).unwrap();
+        assert!(manual_lock.mods[0].files.is_empty());
+        manual_lock.save(&lock_path(&recipe)).unwrap();
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='Tool'\nnexus=1\ntarget='data'\n").unwrap();
+        assert!(needs_nexus_plan(&recipe, true).unwrap());
+        r.file_calls.borrow_mut().clear();
+        let (data_lock, _) = plan_reusing_lock(&recipe, &r).unwrap();
+        assert_eq!(*r.file_calls.borrow(), vec![1]);
+        assert_eq!(data_lock.mods[0].files[0].file_id, Some(11));
+    }
+
+    #[test]
+    fn plan_still_refreshes_from_nexus_with_existing_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let mut r = FakeRemote::default();
+        r.add(1, "One", vec![(11, "One", "one.7z", None)]);
+        let recipe = t.path().join("pack.toml");
+        std::fs::write(&recipe, "[pack]\nname='P'\n[[mod]]\nname='One'\nnexus=1\n").unwrap();
+        let (lock1, _) = plan(&recipe, &r).unwrap();
+        lock1.save(&lock_path(&recipe)).unwrap();
+
+        assert!(needs_nexus_plan(&recipe, false).unwrap());
+        r.info_calls.borrow_mut().clear();
+        r.file_calls.borrow_mut().clear();
+        let _ = plan(&recipe, &r).unwrap();
+        assert_eq!(*r.info_calls.borrow(), vec![1]);
+        assert_eq!(*r.file_calls.borrow(), vec![1]);
     }
 }
